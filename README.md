@@ -8,7 +8,6 @@
   <a href="https://github.com/dryram3n/OLauncher/releases/latest"><img src="assets/links/download.png" alt="Download" height="36" /></a>&nbsp;
   <a href="#what-it-does"><img src="assets/links/features.png" alt="Features" height="36" /></a>&nbsp;
   <a href="#install-and-updates"><img src="assets/links/install.png" alt="Install" height="36" /></a>&nbsp;
-  <a href="#build-from-source"><img src="assets/links/build.png" alt="Build" height="36" /></a>&nbsp;
   <a href="#shortcuts"><img src="assets/links/shortcuts.png" alt="Shortcuts" height="36" /></a>&nbsp;
   <a href="https://github.com/dryram3n/OLauncher/issues/new"><img src="assets/links/issues.png" alt="Report Bug" height="36" /></a>
 </p>
@@ -46,34 +45,9 @@ Grab the latest `OLauncher-Setup-v*.exe` from [GitHub Releases](https://github.c
 - **Safe swap**: On restart, a helper waits for OLauncher to close, re-verifies the binary, keeps the old build as `olauncher.exe.bak`, swaps in the new one, and relaunches. Logs go to `%LOCALAPPDATA%\OLauncher\updates\update.log`.
 - **Portable zip**: Every release also ships `OLauncher-v*-win64.zip`. Portable builds still check for updates and save the new `olauncher.exe` in the updates folder for you to swap manually.
 
-Patch notes in the update popup come straight from the GitHub Release body (curated via `release-notes/vX.Y.Z.md`, or generated from commits since the last tag).
+Patch notes in the update popup come straight from the GitHub Release body.
 
-### Cutting a release
-
-Pushing a `v*` tag that matches `Cargo.toml` triggers `.github/workflows/release.yml`, which tests, builds, packages the zip and installer, generates checksums, and publishes the release.
-
-```powershell
-# Bump version in Cargo.toml, refresh Cargo.lock, commit, then tag:
-cargo check
-git commit -am "Release v0.1.1"
-git tag v0.1.1
-git push origin main v0.1.1
-```
-
-## Build from source
-
-```powershell
-cargo build --release
-.\target\release\olauncher.exe
-```
-
-Run tests:
-
-```powershell
-cargo test
-```
-
-### CLI flags
+## CLI flags
 
 - `--scan-json`: Run a headless drive scan and print detected drives and games as JSON.
 - `--immersive`: Open straight into Big Picture mode.
