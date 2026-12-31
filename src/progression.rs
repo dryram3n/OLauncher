@@ -2147,7 +2147,15 @@ pub fn export_profile_card_png(
             format!("{} DAYS", profile.daily_streak),
             [246, 198, 86],
         ),
-        ("LIBRARY", format!("{} GAMES", games.len()), [86, 236, 158]),
+        (
+            "LIBRARY",
+            format!(
+                "{} {}",
+                games.len(),
+                if games.len() == 1 { "GAME" } else { "GAMES" }
+            ),
+            [86, 236, 158],
+        ),
     ];
     for (i, (lbl, val, col)) in kpis.iter().enumerate() {
         let kx = 40 + (i as u32) * 224;

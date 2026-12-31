@@ -82,6 +82,13 @@ impl Drop for TrayController {
     }
 }
 
+/// Class name of the hidden tray window; also used by the single-instance guard to find us.
+pub const TRAY_WINDOW_CLASS: &str = "OLauncherTrayHiddenWnd";
+/// Posted by a second launch to ask this instance to show its window.
+pub const WM_WAKE_SHOW: u32 = 0x8000 + 43; // WM_APP + 43
+/// Posted by a second `--immersive` launch.
+pub const WM_WAKE_IMMERSIVE: u32 = 0x8000 + 44; // WM_APP + 44
+
 /// Request Windows to trim OLauncher's working set when entering Sleep Mode (hidden/minimized).
 pub fn trim_working_set() {
     #[cfg(windows)]
@@ -103,11 +110,13 @@ mod win32_impl {
         MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
     };
     use windows_sys::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+        NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
+        NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     const WM_TRAY_ICON: u32 = WM_APP + 42;
+    const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
     const HOTKEY_ID: i32 = 1;
     const VK_G: u32 = 0x47;
 
@@ -121,6 +130,26 @@ mod win32_impl {
         tx: Sender<TrayCommand>,
         quick_games: Arc<Mutex<Vec<TrayQuickGame>>>,
         repaint_ctx: Option<eframe::egui::Context>,
+        /// Registered "TaskbarCreated" message, broadcast when Explorer (re)starts.
+        taskbar_created_msg: u32,
+        nid: NOTIFYICONDATAW,
+    }
+
+    /// Adds the tray icon and opts into the modern (v4) callback protocol.
+    unsafe fn add_tray_icon(nid: &mut NOTIFYICONDATAW) {
+        unsafe {
+            // Remove any stale entry first so a re-add after an Explorer crash never fails.
+            Shell_NotifyIconW(NIM_DELETE, nid);
+            if Shell_NotifyIconW(NIM_ADD, nid) != 0 {
+                nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                Shell_NotifyIconW(NIM_SETVERSION, nid);
+            }
+        }
+    }
+
+    /// Menu labels treat `&` as a mnemonic prefix; escape it so game titles render verbatim.
+    fn menu_safe(s: &str) -> String {
+        s.replace('&', "&&")
     }
 
     fn wide_null(s: &str) -> Vec<u16> {
@@ -150,6 +179,20 @@ mod win32_impl {
         let state = unsafe { &*ptr };
 
         match msg {
+            m if m == state.taskbar_created_msg && m != 0 => {
+                // Explorer restarted (crash, shell restart, or DPI/theme change): re-register.
+                let mut nid = state.nid;
+                unsafe { add_tray_icon(&mut nid) };
+                0
+            }
+            WM_WAKE_SHOW => {
+                send_cmd(state, TrayCommand::Show);
+                0
+            }
+            WM_WAKE_IMMERSIVE => {
+                send_cmd(state, TrayCommand::Immersive);
+                0
+            }
             WM_HOTKEY => {
                 if wparam as i32 == HOTKEY_ID {
                     send_cmd(state, TrayCommand::Show);
@@ -157,10 +200,11 @@ mod win32_impl {
                 0
             }
             WM_TRAY_ICON => {
+                // NOTIFYICON_VERSION_4: event in LOWORD(lparam).
                 let ev = (lparam & 0xFFFF) as u32;
-                if ev == WM_LBUTTONDBLCLK || ev == WM_LBUTTONUP {
+                if ev == NIN_SELECT || ev == NIN_KEYSELECT || ev == WM_LBUTTONDBLCLK {
                     send_cmd(state, TrayCommand::Show);
-                } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                } else if ev == WM_CONTEXTMENU {
                     unsafe { show_context_menu(hwnd, state) };
                 }
                 0
@@ -216,7 +260,7 @@ mod win32_impl {
             && !guard.is_empty()
         {
             for (i, g) in guard.iter().take(5).enumerate() {
-                let lbl = wide_null(&format!("Play: {}", g.title));
+                let lbl = wide_null(&format!("Play: {}", menu_safe(&g.title)));
                 unsafe {
                     AppendMenuW(menu, MF_STRING, CMD_GAME_BASE + i, lbl.as_ptr());
                 }
@@ -256,7 +300,7 @@ mod win32_impl {
     ) {
         unsafe {
             let hinstance = GetModuleHandleW(std::ptr::null());
-            let class_name = wide_null("OLauncherTrayHiddenWnd");
+            let class_name = wide_null(TRAY_WINDOW_CLASS);
 
             let wc = WNDCLASSW {
                 style: 0,
@@ -291,22 +335,14 @@ mod win32_impl {
             }
             hwnd_out.store(hwnd as isize, Ordering::Relaxed);
 
-            let state = Box::new(TrayState {
-                tx,
-                quick_games,
-                repaint_ctx,
-            });
-            let state_ptr = Box::into_raw(state);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-
             // Load embedded app icon (resource ID 1 from winresource) or fallback to standard icon
             #[allow(clippy::manual_dangling_ptr)]
             let hicon = LoadImageW(
                 hinstance,
                 1usize as *const u16,
                 IMAGE_ICON,
-                16,
-                16,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
                 LR_DEFAULTCOLOR,
             );
             let final_icon = if !hicon.is_null() {
@@ -319,14 +355,25 @@ mod win32_impl {
             nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
             nid.uID = 1;
-            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
             nid.uCallbackMessage = WM_TRAY_ICON;
             nid.hIcon = final_icon;
             let tip = wide_null("OLauncher - Unified Game Launcher");
             for (i, ch) in tip.iter().take(nid.szTip.len() - 1).enumerate() {
                 nid.szTip[i] = *ch;
             }
-            Shell_NotifyIconW(NIM_ADD, &nid);
+            add_tray_icon(&mut nid);
+
+            let taskbar_msg = RegisterWindowMessageW(wide_null("TaskbarCreated").as_ptr());
+            let state = Box::new(TrayState {
+                tx,
+                quick_games,
+                repaint_ctx,
+                taskbar_created_msg: taskbar_msg,
+                nid,
+            });
+            let state_ptr = Box::into_raw(state);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
             if hotkey_enabled {
                 RegisterHotKey(
@@ -347,6 +394,9 @@ mod win32_impl {
                 UnregisterHotKey(hwnd, HOTKEY_ID);
             }
             Shell_NotifyIconW(NIM_DELETE, &nid);
+            if !hicon.is_null() {
+                DestroyIcon(hicon);
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = Box::from_raw(state_ptr);
         }

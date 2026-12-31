@@ -878,6 +878,158 @@ impl Default for AudioConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OverlayPreset {
+    Minimal,
+    #[default]
+    Simple,
+    Advanced,
+    Benchmark,
+    Custom,
+}
+
+impl OverlayPreset {
+    pub const ALL: &'static [OverlayPreset] = &[
+        OverlayPreset::Minimal,
+        OverlayPreset::Simple,
+        OverlayPreset::Advanced,
+        OverlayPreset::Benchmark,
+        OverlayPreset::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OverlayPreset::Minimal => "Minimal",
+            OverlayPreset::Simple => "Simple",
+            OverlayPreset::Advanced => "Advanced",
+            OverlayPreset::Benchmark => "Benchmark",
+            OverlayPreset::Custom => "Custom",
+        }
+    }
+
+    pub fn blurb(self) -> &'static str {
+        match self {
+            OverlayPreset::Minimal => "FPS and frame time only",
+            OverlayPreset::Simple => "FPS, frame gen, upscaler, core specs, one tip",
+            OverlayPreset::Advanced => "Adds 1% lows, graph, session stats, full specs",
+            OverlayPreset::Benchmark => "All metrics, graph, frame gen ratio, present mode",
+            OverlayPreset::Custom => "Pick each metric and tune the layout",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum OverlayAnchor {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Custom,
+}
+
+impl OverlayAnchor {
+    pub const ALL: &'static [OverlayAnchor] = &[
+        OverlayAnchor::TopLeft,
+        OverlayAnchor::TopRight,
+        OverlayAnchor::BottomLeft,
+        OverlayAnchor::BottomRight,
+        OverlayAnchor::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OverlayAnchor::TopLeft => "Top Left",
+            OverlayAnchor::TopRight => "Top Right",
+            OverlayAnchor::BottomLeft => "Bottom Left",
+            OverlayAnchor::BottomRight => "Bottom Right",
+            OverlayAnchor::Custom => "Custom Offset",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayCustomConfig {
+    pub show_fps: bool,
+    pub show_frametime: bool,
+    pub show_lows: bool,
+    pub show_graph: bool,
+    pub show_session: bool,
+    pub show_frame_gen: bool,
+    pub show_upscaler: bool,
+    pub show_present_mode: bool,
+    pub show_hardware: bool,
+    pub show_hardware_full: bool,
+    pub show_tips: bool,
+    pub width: f32,
+    pub font_scale: f32,
+    pub use_theme_accent: bool,
+    pub accent: [u8; 3],
+}
+
+impl Default for OverlayCustomConfig {
+    fn default() -> Self {
+        Self {
+            show_fps: true,
+            show_frametime: true,
+            show_lows: true,
+            show_graph: true,
+            show_session: true,
+            show_frame_gen: true,
+            show_upscaler: true,
+            show_present_mode: true,
+            show_hardware: true,
+            show_hardware_full: true,
+            show_tips: true,
+            width: 348.0,
+            font_scale: 1.0,
+            use_theme_accent: true,
+            accent: [136, 192, 208],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayConfig {
+    pub enabled: bool,
+    pub preset: OverlayPreset,
+    pub auto_show_in_games: bool,
+    pub hotkey_enabled: bool,
+    pub show_tips: bool,
+    pub online_tips: bool,
+    pub tips_rotate_secs: u32,
+    pub anchor: OverlayAnchor,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub opacity: f32,
+    pub scale: f32,
+    pub presentmon_path: String,
+    pub custom: OverlayCustomConfig,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preset: OverlayPreset::Simple,
+            auto_show_in_games: true,
+            hotkey_enabled: true,
+            show_tips: true,
+            online_tips: true,
+            tips_rotate_secs: 8,
+            anchor: OverlayAnchor::TopLeft,
+            offset_x: 24,
+            offset_y: 24,
+            opacity: 0.9,
+            scale: 1.0,
+            presentmon_path: String::new(),
+            custom: OverlayCustomConfig::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScannerConfig {
@@ -928,6 +1080,28 @@ impl Default for ScannerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AppLanguage {
+    #[default]
+    English,
+}
+
+impl AppLanguage {
+    pub const ALL: &'static [AppLanguage] = &[AppLanguage::English];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AppLanguage::English => "English",
+        }
+    }
+
+    pub fn steam_api_name(self) -> &'static str {
+        match self {
+            AppLanguage::English => "english",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -936,6 +1110,8 @@ pub struct AppConfig {
     pub cursor: CursorConfig,
     pub audio: AudioConfig,
     pub scanner: ScannerConfig,
+    pub overlay: OverlayConfig,
+    pub language: AppLanguage,
     pub gpu_backend: GpuBackend,
     pub font_id: String,
     pub startup_view: StartupView,
@@ -977,6 +1153,8 @@ impl Default for AppConfig {
             cursor: CursorConfig::default(),
             audio: AudioConfig::default(),
             scanner: ScannerConfig::default(),
+            overlay: OverlayConfig::default(),
+            language: AppLanguage::default(),
             gpu_backend: GpuBackend::Auto,
             font_id: "segoe_ui".to_string(),
             startup_view: StartupView::Library,

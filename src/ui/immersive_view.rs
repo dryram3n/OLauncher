@@ -450,9 +450,10 @@ pub fn render_immersive_view(
                         for &m in SortMode::ALL {
                             if ui
                                 .selectable_value(&mut config.sort_mode, m, m.label())
-                                .changed()
+                                .clicked()
                             {
                                 act.dirty_config = true;
+                                ui.close();
                             }
                         }
                     });

@@ -1,6 +1,6 @@
 [package]
 name = "olauncher"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Low-footprint, customizable unified game launcher built in pure Rust"
 license = "MIT"
@@ -8,6 +8,10 @@ license = "MIT"
 [[bin]]
 name = "olauncher"
 path = "src/main.rs"
+
+[[bin]]
+name = "olauncher-setup"
+path = "src/bin/setup.rs"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wgpu_no_default_features"] }
@@ -36,6 +40,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
 ] }

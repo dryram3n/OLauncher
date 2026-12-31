@@ -6,6 +6,7 @@ pub mod drive_radar_view;
 pub mod game_info_modal;
 pub mod immersive_view;
 pub mod library_view;
+pub mod overlay_view;
 pub mod overlays;
 pub mod profile_view;
 pub mod settings_view;
@@ -23,12 +24,18 @@ use crate::cleanup::{
 use crate::fx::backdrop::{BackdropParams, init_backdrop_pipeline, paint_backdrop};
 use crate::fx::cursor::CustomCursor;
 use crate::fx::particles::ParticleSystem;
-use crate::game_info::{CachedGameInfo, GameInfoCache, HardwareProfile, fetch_game_info};
+use crate::game_info::{
+    CachedGameInfo, GameInfoCache, HardwareProfile, fetch_game_info_for_language,
+};
 use crate::input::{GamepadInput, NavEvent};
 use crate::launcher::{ActiveProcess, create_desktop_shortcut, launch_game, open_install_folder};
 use crate::models::{
-    AppConfig, DriveInfo, GameSource, LaunchAction, LaunchVariant, LibraryData, LibraryViewTab,
-    QualityMode, ScanProgress, SortMode, StartupView, ThemeConfig,
+    AppConfig, DriveInfo, GameEntry, GameSource, LaunchAction, LaunchVariant, LibraryData,
+    LibraryViewTab, QualityMode, ScanProgress, SortMode, StartupView, ThemeConfig,
+};
+use crate::overlay::{
+    OverlayController, OverlayShared, OverlayTarget, OverlayTips, download_presentmon,
+    fetch_overlay_tips, fetch_overlay_tips_offline, probe_overlay_hardware,
 };
 use crate::progression::{
     AchCategory, EvalSnapshot, ProfileState, evaluate_achievements, export_profile_card_png,
@@ -60,6 +67,7 @@ use crate::ui::immersive_view::render_immersive_view;
 use crate::ui::library_view::{
     LibraryActions, QuickFilter, SidebarStats, render_library_main, render_sidebar,
 };
+use crate::ui::overlay_view::{OverlayActions, OverlayViewInput, render_overlay_view};
 use crate::ui::overlays::{
     PaletteAction as OverlayPaletteAction, PaletteTab, RouletteAction, RouletteState,
     render_command_palette as render_overlay_palette, render_roulette_modal,
@@ -72,6 +80,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use eframe::egui::{self, CornerRadius, RichText, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -80,6 +89,7 @@ enum ActivePage {
     Library,
     DriveRadar,
     Profile,
+    Overlay,
     Settings,
 }
 
@@ -195,6 +205,20 @@ pub struct OLauncherApp {
     running_ids: HashSet<String>,
     toasts: Vec<Toast>,
 
+    // Beta in-game overlay
+    overlay_controller: OverlayController,
+    overlay_shared: Arc<Mutex<OverlayShared>>,
+    overlay_game_id: Option<String>,
+    overlay_tips: HashMap<String, OverlayTips>,
+    overlay_tips_loading: HashSet<String>,
+    overlay_tips_tx: Sender<OverlayTips>,
+    overlay_tips_rx: Receiver<OverlayTips>,
+    overlay_tips_attempt: HashMap<String, Instant>,
+    overlay_pm_tx: Sender<Result<(String, String), String>>,
+    overlay_pm_rx: Receiver<Result<(String, String), String>>,
+    overlay_pm_downloading: bool,
+    overlay_pm_hint: String,
+
     // Self-update check, download and restart helper
     update_tx: Sender<UpdateEvent>,
     update_rx: Receiver<UpdateEvent>,
@@ -227,7 +251,10 @@ impl OLauncherApp {
         cli_settings: bool,
         cli_profile: bool,
         cli_updated: bool,
+        cli_overlay: bool,
+        cli_background: bool,
     ) -> Self {
+        migrate_autostart_to_background();
         let storage = StoragePaths::resolve();
         let config = storage.load_config();
         let library = storage.load_library();
@@ -243,6 +270,23 @@ impl OLauncherApp {
             ("Software Fallback".to_string(), "Software".to_string())
         };
         let hw_profile = HardwareProfile::probe(&gpu_name_only);
+
+        // Beta overlay HUD thread (Win32 layered window) with shared state.
+        let overlay_hw = probe_overlay_hardware(&hw_profile);
+        let overlay_shared = Arc::new(Mutex::new(OverlayShared {
+            config: config.overlay.clone(),
+            accent: config.theme.accent,
+            accent_secondary: config.theme.accent_secondary,
+            bg: config.theme.bg,
+            text: config.theme.text,
+            muted: config.theme.text_muted,
+            hardware: overlay_hw,
+            ..Default::default()
+        }));
+        let overlay_controller =
+            OverlayController::start(overlay_shared.clone(), storage.root.join("tools"));
+        let (overlay_tips_tx, overlay_tips_rx) = unbounded();
+        let (overlay_pm_tx, overlay_pm_rx) = unbounded();
 
         let drives = enumerate_drives();
         let saved_themes = storage.list_custom_themes();
@@ -290,7 +334,9 @@ impl OLauncherApp {
             drives,
             hw_profile,
             active_gpu_label,
-            page: if cli_profile {
+            page: if cli_overlay {
+                ActivePage::Overlay
+            } else if cli_profile {
                 ActivePage::Profile
             } else if cli_settings {
                 ActivePage::Settings
@@ -322,7 +368,7 @@ impl OLauncherApp {
             last_hovered_id: None,
 
             tray,
-            hidden_to_tray: false,
+            hidden_to_tray: cli_background,
             allow_real_quit: false,
             sleeping_low_ram: false,
 
@@ -384,6 +430,18 @@ impl OLauncherApp {
             running_procs: Vec::new(),
             running_ids: HashSet::new(),
             toasts: Vec::new(),
+            overlay_controller,
+            overlay_shared,
+            overlay_game_id: None,
+            overlay_tips: HashMap::new(),
+            overlay_tips_loading: HashSet::new(),
+            overlay_tips_tx,
+            overlay_tips_rx,
+            overlay_tips_attempt: HashMap::new(),
+            overlay_pm_tx,
+            overlay_pm_rx,
+            overlay_pm_downloading: false,
+            overlay_pm_hint: String::new(),
             update_tx,
             update_rx,
             update_phase: UpdatePhase::Idle,
@@ -818,8 +876,9 @@ impl OLauncherApp {
                 .get(game_id)
                 .and_then(|c| c.steam_appid.clone());
             let tx = self.info_tx.clone();
+            let language = self.config.language;
             thread::spawn(move || {
-                let info = fetch_game_info(&game, known_appid.as_deref());
+                let info = fetch_game_info_for_language(&game, known_appid.as_deref(), language);
                 let _ = tx.send(info);
             });
         }
@@ -886,6 +945,7 @@ impl OLauncherApp {
                 self.check_progression();
                 self.running_procs.push(proc);
                 self.rebuild_running_ids();
+                self.overlay_game_id = Some(game.id.clone());
                 self.refresh_tray_quick_games();
                 self.toast(format!("Launched {}", game.title));
                 if self.config.minimize_on_launch {
@@ -925,6 +985,7 @@ impl OLauncherApp {
                 self.check_progression();
                 self.running_procs.push(proc);
                 self.rebuild_running_ids();
+                self.overlay_game_id = Some(custom_game.id.clone());
                 self.refresh_tray_quick_games();
                 self.toast(format!("Launched {} ({})", custom_game.title, variant.name));
                 if self.config.minimize_on_launch {
@@ -1025,7 +1086,6 @@ impl OLauncherApp {
                 }
                 TrayCommand::Quit => {
                     self.allow_real_quit = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -1041,6 +1101,150 @@ impl OLauncherApp {
         } else if !should_sleep && self.sleeping_low_ram {
             self.sleeping_low_ram = false;
         }
+    }
+
+    fn sync_overlay_state(&mut self) {
+        // PresentMon helper download results
+        let pm_results: Vec<Result<(String, String), String>> =
+            self.overlay_pm_rx.try_iter().collect();
+        for res in pm_results {
+            self.overlay_pm_downloading = false;
+            match res {
+                Ok((path, version)) => {
+                    self.overlay_pm_hint = format!("v{version}");
+                    self.audio.play(UiSound::ScanComplete, &self.config.audio);
+                    self.toast(format!("PresentMon {version} installed: {path}"));
+                }
+                Err(e) => {
+                    self.audio.play(UiSound::Error, &self.config.audio);
+                    self.toast_err(e);
+                }
+            }
+        }
+        // Tips fetch results
+        let tips_results: Vec<OverlayTips> = self.overlay_tips_rx.try_iter().collect();
+        for tips in tips_results {
+            self.overlay_tips_loading.remove(&tips.game_id);
+            self.overlay_tips.insert(tips.game_id.clone(), tips);
+        }
+
+        // Default game selection: running game, then most recent installed game.
+        if self.overlay_game_id.is_none() {
+            self.overlay_game_id = self
+                .running_procs
+                .first()
+                .map(|p| p.info.game_id.clone())
+                .or_else(|| {
+                    self.library
+                        .games
+                        .iter()
+                        .filter(|g| g.installed && !g.hidden)
+                        .max_by_key(|g| g.last_played_epoch)
+                        .map(|g| g.id.clone())
+                });
+        }
+        if let Some(ref gid) = self.overlay_game_id
+            && !self.library.games.iter().any(|g| &g.id == gid)
+        {
+            self.overlay_game_id = None;
+        }
+
+        let target = self.running_procs.first().map(|p| {
+            let g = self.library.games.iter().find(|g| g.id == p.info.game_id);
+            let exe_name = g
+                .and_then(|g| g.exe_path.clone())
+                .and_then(|path| {
+                    Path::new(&path)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                })
+                .unwrap_or_default();
+            OverlayTarget {
+                game_id: p.info.game_id.clone(),
+                title: p.info.title.clone(),
+                pid: p.info.pid,
+                exe_name,
+                appid: self
+                    .info_cache
+                    .get(&p.info.game_id)
+                    .and_then(|c| c.steam_appid.clone()),
+                drive: g.map(|g| g.drive.clone()).unwrap_or_default(),
+                install_dir: g.and_then(|g| g.install_dir.clone()).unwrap_or_default(),
+            }
+        });
+
+        // Auto-fetch free tips only when the Overlay page is open or the HUD is visible.
+        let overlay_visible = self
+            .overlay_shared
+            .lock()
+            .map(|g| g.status.visible)
+            .unwrap_or(false);
+        if self.config.overlay.online_tips
+            && (self.page == ActivePage::Overlay || overlay_visible)
+            && let Some(gid) = self.overlay_game_id.clone()
+        {
+            let now = now_epoch();
+            let fresh = self
+                .overlay_tips
+                .get(&gid)
+                .is_some_and(|t| now.saturating_sub(t.fetched_epoch) < 900);
+            let cooling = self
+                .overlay_tips_attempt
+                .get(&gid)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(30));
+            if !fresh && !self.overlay_tips_loading.contains(&gid) && !cooling {
+                self.start_overlay_tips_fetch(&gid);
+            }
+        }
+
+        let selected_tips: Vec<String> = self
+            .overlay_game_id
+            .as_ref()
+            .and_then(|gid| self.overlay_tips.get(gid))
+            .map(|t| t.items.iter().map(|i| i.text.clone()).collect())
+            .unwrap_or_default();
+
+        if let Ok(mut g) = self.overlay_shared.lock() {
+            g.config = self.config.overlay.clone();
+            let th = &self.config.theme;
+            g.accent = th.accent;
+            g.accent_secondary = th.accent_secondary;
+            g.bg = th.bg;
+            g.text = th.text;
+            g.muted = th.text_muted;
+            g.auto_game_running = !self.running_procs.is_empty();
+            g.target = target;
+            g.tips = selected_tips;
+        }
+    }
+
+    fn start_overlay_tips_fetch(&mut self, game_id: &str) {
+        let Some(game) = self.library.games.iter().find(|g| g.id == game_id) else {
+            return;
+        };
+        let title = game.title.clone();
+        let appid = self
+            .info_cache
+            .get(game_id)
+            .and_then(|c| c.steam_appid.clone());
+        if !self.config.overlay.online_tips {
+            let offline = fetch_overlay_tips_offline(game_id, &title, appid.as_deref());
+            self.overlay_tips_loading.remove(game_id);
+            self.overlay_tips.insert(game_id.to_string(), offline);
+            return;
+        }
+        if !self.overlay_tips_loading.insert(game_id.to_string()) {
+            return;
+        }
+        self.overlay_tips_attempt
+            .insert(game_id.to_string(), Instant::now());
+        let tx = self.overlay_tips_tx.clone();
+        let gid = game_id.to_string();
+        let language = self.config.language;
+        thread::spawn(move || {
+            let tips = fetch_overlay_tips(&gid, &title, appid.as_deref(), language);
+            let _ = tx.send(tips);
+        });
     }
 
     fn poll_relocate(&mut self) {
@@ -1641,6 +1845,8 @@ impl OLauncherApp {
             self.cached_ram_mb = process_memory_mb();
             self.last_mem_poll = Instant::now();
         }
+
+        self.sync_overlay_state();
     }
 
     fn flush_saves(&mut self) {
@@ -1689,12 +1895,13 @@ impl OLauncherApp {
         filtered_indices: &[usize],
         focused: bool,
     ) {
-        let modal_open = self.palette_open
-            || self.add_game_draft.open
+        let other_modal_open = self.add_game_draft.open
             || self.add_col_draft.open
             || self.info_open_id.is_some()
             || self.cleanup_state.open
-            || self.update_modal_open;
+            || self.update_modal_open
+            || self.roulette.open;
+        let modal_open = self.palette_open || other_modal_open;
         let typing = ctx.egui_wants_keyboard_input();
         let (f11, ctrl_k, ctrl_f, ctrl_r, ctrl_comma, esc, left, right, enter, fav_key, tab_key) =
             ctx.input(|i| {
@@ -1713,7 +1920,7 @@ impl OLauncherApp {
                 )
             });
 
-        if f11 {
+        if f11 && !modal_open {
             self.immersive_mode = !self.immersive_mode;
             self.quick_menu_open = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.immersive_mode));
@@ -1725,7 +1932,7 @@ impl OLauncherApp {
             }
             self.audio.play(UiSound::Tab, &self.config.audio);
         }
-        if ctrl_k {
+        if ctrl_k && !other_modal_open {
             self.palette_open = !self.palette_open;
             if self.palette_open {
                 self.palette_just_opened = true;
@@ -1738,14 +1945,14 @@ impl OLauncherApp {
                 self.audio.play(UiSound::ModalClose, &self.config.audio);
             }
         }
-        if ctrl_f && !self.immersive_mode {
+        if ctrl_f && !self.immersive_mode && !modal_open {
             self.page = ActivePage::Library;
             self.search_focus_req = true;
         }
-        if ctrl_r {
+        if ctrl_r && !modal_open {
             self.start_scan();
         }
-        if ctrl_comma {
+        if ctrl_comma && !modal_open {
             self.immersive_mode = false;
             self.quick_menu_open = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -1794,7 +2001,7 @@ impl OLauncherApp {
         let nav_events = self.gamepad.poll(self.config.gamepad_enabled, focused);
         for ev in nav_events {
             match ev {
-                NavEvent::ToggleImmersive => {
+                NavEvent::ToggleImmersive if !modal_open => {
                     self.immersive_mode = !self.immersive_mode;
                     self.quick_menu_open = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.immersive_mode));
@@ -1836,7 +2043,9 @@ impl OLauncherApp {
                     }
                 }
                 NavEvent::Back => {
-                    if self.info_open_id.is_some() {
+                    if self.roulette.open {
+                        self.roulette.open = false;
+                    } else if self.info_open_id.is_some() {
                         self.info_open_id = None;
                     } else if self.palette_open {
                         self.palette_open = false;
@@ -1864,18 +2073,21 @@ impl OLauncherApp {
                 }
                 NavEvent::QuickMenu => {
                     if self.immersive_mode {
-                        self.quick_menu_open = !self.quick_menu_open;
-                    } else {
+                        if !modal_open {
+                            self.quick_menu_open = !self.quick_menu_open;
+                            self.audio.play(UiSound::Tab, &self.config.audio);
+                        }
+                    } else if !other_modal_open {
                         self.palette_open = !self.palette_open;
                         if self.palette_open {
                             self.palette_just_opened = true;
                             self.palette_selected_idx = 0;
                             self.palette_query.clear();
                         }
+                        self.audio.play(UiSound::Tab, &self.config.audio);
                     }
-                    self.audio.play(UiSound::Tab, &self.config.audio);
                 }
-                NavEvent::Search => {
+                NavEvent::Search if !other_modal_open => {
                     self.palette_open = true;
                     self.palette_just_opened = true;
                     self.palette_selected_idx = 0;
@@ -1914,7 +2126,7 @@ fn set_windows_autostart(enable: bool) -> Result<(), String> {
         .map_err(|e| format!("Registry error: {e}"))?;
     if enable {
         let exe = std::env::current_exe().map_err(|e| format!("Failed locating exe: {e}"))?;
-        let val = format!("\"{}\"", exe.display());
+        let val = format!("\"{}\" --background", exe.display());
         key.set_value("OLauncher", &val)
             .map_err(|e| format!("Failed setting Run key: {e}"))?;
     } else {
@@ -1922,6 +2134,31 @@ fn set_windows_autostart(enable: bool) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Older builds registered autostart without `--background`, which popped the full window open
+/// at every logon. Upgrade only entries that point at this exact executable, so a dev build can
+/// never hijack an installed copy's entry.
+#[cfg(windows)]
+fn migrate_autostart_to_background() {
+    use winreg::RegKey;
+    use winreg::enums::*;
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        KEY_READ | KEY_WRITE,
+    ) else {
+        return;
+    };
+    let old = format!("\"{}\"", exe.display());
+    if key.get_value::<String, _>("OLauncher").ok().as_deref() == Some(old.as_str()) {
+        let _ = key.set_value("OLauncher", &format!("{old} --background"));
+    }
+}
+
+#[cfg(not(windows))]
+fn migrate_autostart_to_background() {}
 
 #[cfg(not(windows))]
 fn set_windows_autostart(_enable: bool) -> Result<(), String> {
@@ -1963,6 +2200,10 @@ impl eframe::App for OLauncherApp {
 
         // When hidden in System Tray Sleep Mode, skip UI rendering and wake every 1.5s
         if self.hidden_to_tray {
+            // Keep the lightweight bookkeeping alive while hidden: reap exited game processes
+            // (so playtime is measured at the real exit time, not when the window returns),
+            // finish scans/updates, and flush saves.
+            self.poll_background(ctx);
             ctx.request_repaint_after(Duration::from_millis(1500));
             return;
         }
@@ -2167,6 +2408,18 @@ impl eframe::App for OLauncherApp {
                             self.page = ActivePage::Settings;
                             self.saved_themes = self.storage.list_custom_themes();
                             self.cached_art_bytes = self.storage.art_cache_size_bytes();
+                            self.audio.play(UiSound::Tab, &self.config.audio);
+                        }
+                        if pill_button(
+                            ui,
+                            "Overlay · Beta",
+                            self.page == ActivePage::Overlay,
+                            &theme,
+                            Some(theme.accent_secondary),
+                        )
+                        .clicked()
+                        {
+                            self.page = ActivePage::Overlay;
                             self.audio.play(UiSound::Tab, &self.config.audio);
                         }
                         if pill_button(ui, "Roulette", self.roulette.open, &theme, None).clicked() {
@@ -2389,6 +2642,7 @@ impl eframe::App for OLauncherApp {
                                         &self.detail_captures,
                                         &mut self.detail_tags_draft,
                                         &mut self.detail_confirm_delete,
+                                        self.config.confirm_before_delete,
                                         &mut self.art,
                                         &theme,
                                     );
@@ -2726,6 +2980,153 @@ impl eframe::App for OLauncherApp {
                         });
                 }
 
+                ActivePage::Overlay => {
+                    let overlay_status = self
+                        .overlay_shared
+                        .lock()
+                        .map(|g| g.status.clone())
+                        .unwrap_or_default();
+                    let overlay_hw = self
+                        .overlay_shared
+                        .lock()
+                        .map(|g| g.hardware.clone())
+                        .unwrap_or_default();
+                    let selected_id = self.overlay_game_id.clone();
+                    let mut overlay_games: Vec<GameEntry> = self
+                        .library
+                        .games
+                        .iter()
+                        .filter(|g| g.installed && !g.hidden)
+                        .cloned()
+                        .collect();
+                    if let Some(ref sid) = selected_id
+                        && !overlay_games.iter().any(|g| &g.id == sid)
+                        && let Some(g) = self.library.games.iter().find(|g| &g.id == sid)
+                    {
+                        overlay_games.push(g.clone());
+                    }
+                    let running_ids_ref = &self.running_ids;
+                    overlay_games.sort_by(|a, b| {
+                        running_ids_ref
+                            .contains(&b.id)
+                            .cmp(&running_ids_ref.contains(&a.id))
+                            .then_with(|| b.last_played_epoch.cmp(&a.last_played_epoch))
+                            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                    });
+                    let tracked_label = self.running_procs.first().map(|p| p.info.title.clone());
+                    let tools_dir_display = self
+                        .storage
+                        .root
+                        .join("tools")
+                        .to_string_lossy()
+                        .to_string();
+                    let tips_for_view: Option<OverlayTips> = selected_id
+                        .as_ref()
+                        .and_then(|id| self.overlay_tips.get(id).cloned());
+                    let tips_loading = selected_id
+                        .as_ref()
+                        .is_some_and(|id| self.overlay_tips_loading.contains(id));
+                    let pm_hint = self.overlay_pm_hint.clone();
+                    let pm_downloading = self.overlay_pm_downloading;
+                    let language_label = self.config.language.label();
+                    let mut oact = OverlayActions::default();
+                    {
+                        let overlay_cfg = &mut self.config.overlay;
+                        let theme_ref = &self.config.theme;
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 18)))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("overlay_beta_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let input = OverlayViewInput {
+                                            games: &overlay_games,
+                                            selected_game_id: selected_id.as_deref(),
+                                            tracked_label: tracked_label.as_deref(),
+                                            status: &overlay_status,
+                                            hardware: &overlay_hw,
+                                            available: true,
+                                            tips: tips_for_view.as_ref(),
+                                            tips_loading,
+                                            presentmon_downloading: pm_downloading,
+                                            tools_dir: &tools_dir_display,
+                                            presentmon_version_hint: &pm_hint,
+                                            language_label,
+                                        };
+                                        oact =
+                                            render_overlay_view(ui, overlay_cfg, &input, theme_ref);
+                                    });
+                            });
+                    }
+                    if oact.dirty_config {
+                        self.config_dirty = true;
+                        if let Ok(mut g) = self.overlay_shared.lock() {
+                            g.config = self.config.overlay.clone();
+                        }
+                    }
+                    if oact.sound_toggle {
+                        self.audio.play(UiSound::Toggle, &self.config.audio);
+                    }
+                    if oact.sound_click {
+                        self.audio.play(UiSound::Tab, &self.config.audio);
+                    }
+                    if let Some(id) = oact.select_game {
+                        self.overlay_game_id = Some(id.clone());
+                        self.overlay_tips_attempt.remove(&id);
+                        self.start_overlay_tips_fetch(&id);
+                    }
+                    if oact.toggle_overlay {
+                        if let Ok(mut g) = self.overlay_shared.lock() {
+                            g.config = self.config.overlay.clone();
+                            g.toggle_request = g.toggle_request.wrapping_add(1);
+                        }
+                        self.audio.play(UiSound::Toggle, &self.config.audio);
+                    }
+                    if oact.refresh_tips {
+                        if let Some(id) = self.overlay_game_id.clone() {
+                            self.overlay_tips_attempt.remove(&id);
+                            self.start_overlay_tips_fetch(&id);
+                        } else {
+                            self.toast("Select a game to fetch tips.");
+                        }
+                    }
+                    if oact.download_presentmon && !self.overlay_pm_downloading {
+                        self.overlay_pm_downloading = true;
+                        let tools_dir = self.storage.root.join("tools");
+                        let tx = self.overlay_pm_tx.clone();
+                        self.toast("Downloading PresentMon from GitHub...");
+                        thread::spawn(move || {
+                            let res = download_presentmon(&tools_dir)
+                                .map(|(p, v)| (p.to_string_lossy().to_string(), v));
+                            let _ = tx.send(res);
+                        });
+                    }
+                    if oact.locate_presentmon
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("PresentMon executable", &["exe"])
+                            .set_title("Locate PresentMon.exe")
+                            .pick_file()
+                    {
+                        self.config.overlay.presentmon_path = path.to_string_lossy().to_string();
+                        self.config_dirty = true;
+                    }
+                    if oact.clear_presentmon {
+                        self.config.overlay.presentmon_path.clear();
+                        self.config_dirty = true;
+                    }
+                    if let Some(url) = oact.open_url {
+                        if !url.starts_with("https://") {
+                            self.audio.play(UiSound::Error, &self.config.audio);
+                            self.toast_err("Blocked a link that is not HTTPS.");
+                        } else if let Err(e) = open::that(&url) {
+                            self.audio.play(UiSound::Error, &self.config.audio);
+                            self.toast_err(format!("Failed opening link: {e}"));
+                        }
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(250));
+                }
+
                 ActivePage::Settings => {
                     let best_streak = self.profile.best_streak;
                     let ach_cnt = self.profile.unlocked_achievements.len();
@@ -2948,7 +3349,12 @@ impl eframe::App for OLauncherApp {
 
         // Revo-style Cleanup Modal
         if self.cleanup_state.open {
-            let ca = render_cleanup_modal(ctx, &mut self.cleanup_state, &self.config.theme);
+            let ca = render_cleanup_modal(
+                ctx,
+                &mut self.cleanup_state,
+                &self.config.theme,
+                self.config.confirm_before_delete,
+            );
             if ca.rescan {
                 let gid = self.cleanup_state.game_id.clone();
                 self.open_cleanup_for(&gid);
@@ -3014,6 +3420,9 @@ impl eframe::App for OLauncherApp {
                 &mut self.palette_selected_idx,
                 &self.library.games,
                 &self.config.theme,
+                cur_lvl,
+                self.profile.best_streak,
+                self.profile.unlocked_achievements.len(),
             ) {
                 OverlayPaletteAction::None => {}
                 OverlayPaletteAction::Close => {
@@ -3069,6 +3478,11 @@ impl eframe::App for OLauncherApp {
                             self.immersive_mode = false;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
                             self.page = ActivePage::Profile;
+                        }
+                        PaletteTab::Overlay => {
+                            self.immersive_mode = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            self.page = ActivePage::Overlay;
                         }
                         PaletteTab::Settings => {
                             self.immersive_mode = false;
@@ -3246,6 +3660,7 @@ impl eframe::App for OLauncherApp {
     }
 
     fn on_exit(&mut self) {
+        self.overlay_controller.shutdown();
         if let Some(ref job) = self.backfill_job {
             job.cancel();
         }

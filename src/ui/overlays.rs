@@ -1,5 +1,6 @@
 use crate::models::{GameEntry, ThemeConfig};
-use crate::theme::{all_builtin_presets, rgb, rgba};
+use crate::progression::theme_requirement;
+use crate::theme::{all_builtin_presets, all_unlockable_presets, rgb, rgba};
 use crate::ui::components::{body_font, mono_font, semi_font};
 use eframe::egui::{self, Color32, CornerRadius, Key, RichText, Stroke, Vec2};
 
@@ -26,6 +27,7 @@ pub enum PaletteTab {
     Immersive,
     Profile,
     DriveRadar,
+    Overlay,
     Settings,
 }
 
@@ -43,6 +45,9 @@ pub fn render_command_palette(
     selected_idx: &mut usize,
     games: &[GameEntry],
     theme: &ThemeConfig,
+    level: u32,
+    best_streak: u32,
+    unlocked_achievements: usize,
 ) -> PaletteAction {
     let mut result = PaletteAction::None;
 
@@ -92,6 +97,13 @@ pub fn render_command_palette(
         ),
         (
             "VIEW",
+            "Open In-Game Overlay (Beta)",
+            "FPS counter, frame gen, upscaler, specs, tips & lookups",
+            theme.accent_secondary,
+            PaletteAction::SwitchTab(PaletteTab::Overlay),
+        ),
+        (
+            "VIEW",
             "Open Settings",
             "Themes, Vulkan/DX12, Tray, Audio & Style Packs",
             theme.text_muted,
@@ -121,7 +133,7 @@ pub fn render_command_palette(
         (
             "ACTION",
             "Export Shareable Profile Card (PNG)",
-            "Save Obsidian profile card to Pictures",
+            "Save profile card to Pictures",
             [255, 132, 184],
             PaletteAction::ExportProfileCard,
         ),
@@ -190,17 +202,35 @@ pub fn render_command_palette(
         }
     }
 
-    // Core preset themes
+    // Theme presets: core themes plus unlocked reward themes
     if !q.is_empty() {
-        for (preset, _, _, _) in all_builtin_presets().iter().take(6) {
-            if preset.preset_name.to_ascii_lowercase().contains(&q) || q.contains("theme") {
+        let mut push_theme = |preset: &ThemeConfig| {
+            let name = &preset.preset_name;
+            if q.contains("theme") || name.to_ascii_lowercase().contains(&q) {
+                let is_current = theme.preset_name.eq_ignore_ascii_case(name);
                 rows.push(PaletteRow {
                     category: "THEME",
-                    title: format!("Theme: {}", preset.preset_name),
-                    subtitle: "Switch color palette instantly".to_string(),
+                    title: format!("Theme: {name}"),
+                    subtitle: if is_current {
+                        "Current color palette".to_string()
+                    } else {
+                        "Switch color palette instantly".to_string()
+                    },
                     accent: preset.accent,
-                    action: PaletteAction::ApplyTheme(preset.preset_name.clone()),
+                    action: PaletteAction::ApplyTheme(name.clone()),
                 });
+            }
+        };
+        for (preset, _, _, _) in all_builtin_presets() {
+            push_theme(preset);
+        }
+        for (preset, _, _, _) in all_unlockable_presets() {
+            if theme_requirement(&preset.preset_name).is_met(
+                level,
+                best_streak,
+                unlocked_achievements,
+            ) {
+                push_theme(preset);
             }
         }
     }
@@ -402,7 +432,7 @@ pub enum RouletteAction {
 }
 
 pub fn filter_roulette_pool(games: &[GameEntry], mood: RouletteMood) -> Vec<&GameEntry> {
-    let mut pool: Vec<&GameEntry> = games
+    let pool: Vec<&GameEntry> = games
         .iter()
         .filter(|g| g.installed && !g.hidden)
         .filter(|g| match mood {
@@ -418,9 +448,6 @@ pub fn filter_roulette_pool(games: &[GameEntry], mood: RouletteMood) -> Vec<&Gam
             RouletteMood::BigDownloads => g.size_bytes >= 30 * 1024 * 1024 * 1024,
         })
         .collect();
-    if pool.is_empty() {
-        pool = games.iter().filter(|g| g.installed && !g.hidden).collect();
-    }
     pool
 }
 
@@ -458,7 +485,7 @@ pub fn render_roulette_modal(
     }
 
     let mut keep_open = true;
-    egui::Window::new("What Should I Play? - Obsidian Roulette")
+    egui::Window::new("What Should I Play? - Game Roulette")
         .id(egui::Id::unique("olauncher_roulette_modal"))
         .open(&mut keep_open)
         .collapsible(false)
@@ -482,8 +509,12 @@ pub fn render_roulette_modal(
             ui.horizontal_wrapped(|ui| {
                 for mood in RouletteMood::ALL {
                     let selected = state.mood == *mood;
-                    if ui.selectable_label(selected, mood.label()).clicked() {
+                    if ui.selectable_label(selected, mood.label()).clicked() && state.mood != *mood
+                    {
                         state.mood = *mood;
+                        state.spinning = false;
+                        state.spin_progress = 1.0;
+                        state.picked_game_id = None;
                     }
                 }
             });
@@ -493,7 +524,7 @@ pub fn render_roulette_modal(
             let picked = state
                 .picked_game_id
                 .as_deref()
-                .and_then(|id| games.iter().find(|g| g.id == id))
+                .and_then(|id| pool.iter().copied().find(|g| g.id == id))
                 .or_else(|| pool.first().copied());
 
             egui::Frame::new()
@@ -548,9 +579,11 @@ pub fn render_roulette_modal(
                             );
                         } else {
                             ui.label(
-                                RichText::new("No installed games match this pool.")
-                                    .font(body_font(13.0))
-                                    .color(rgb(theme.text_muted)),
+                                RichText::new(
+                                    "No installed games match this mood. Pick another mood.",
+                                )
+                                .font(body_font(13.0))
+                                .color(rgb(theme.text_muted)),
                             );
                         }
                     });
@@ -607,9 +640,17 @@ pub fn render_roulette_modal(
             });
             ui.add_space(6.0);
             ui.label(
-                RichText::new(format!("Pool size: {} installed games", pool.len()))
-                    .font(mono_font(9.5))
-                    .color(rgb(theme.text_muted)),
+                RichText::new(format!(
+                    "Pool size: {} {}",
+                    pool.len(),
+                    if pool.len() == 1 {
+                        "installed game"
+                    } else {
+                        "installed games"
+                    }
+                ))
+                .font(mono_font(9.5))
+                .color(rgb(theme.text_muted)),
             );
         });
 

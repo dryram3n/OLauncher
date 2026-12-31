@@ -9,18 +9,23 @@ mod cleanup;
 mod fx;
 mod game_info;
 mod input;
+mod install_core;
+mod installer_ui;
 mod launcher;
 mod models;
 mod net;
+mod overlay;
 mod progression;
 mod relocate;
 mod scanner;
+mod single_instance;
 mod storage;
 #[cfg(test)]
 mod tests;
 mod theme;
 mod tray;
 mod ui;
+mod uninstall;
 mod updater;
 
 use eframe::egui;
@@ -33,6 +38,20 @@ fn main() -> eframe::Result<()> {
     if args.iter().any(|a| a == "--apply-update") {
         let _ = updater::run_apply_update_helper(&args);
         return Ok(());
+    }
+
+    // Uninstall mode, used by the Add/Remove Programs entry written by olauncher-setup.
+    if args.iter().any(|a| a == "--uninstall") {
+        let silent = args.iter().any(|a| a == "--silent");
+        let purge = args.iter().any(|a| a == "--purge");
+        if silent {
+            let code = match uninstall::uninstall_silent(purge) {
+                Ok(()) => 0,
+                Err(_) => 1,
+            };
+            std::process::exit(code);
+        }
+        return uninstall::run_window(purge);
     }
 
     // Headless scanner diagnostic mode: prints detected drives & games as JSON
@@ -51,14 +70,24 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
+    let cli_immersive = args.iter().any(|a| a == "--immersive");
+    // Autostart launches pass --background so the app comes up quietly in the tray.
+    let cli_background = args.iter().any(|a| a == "--background");
+
+    // Single instance: a second launch wakes the first (e.g. one hidden in the tray) and exits.
+    let _instance = match single_instance::acquire(cli_immersive) {
+        single_instance::Instance::Forwarded => return Ok(()),
+        single_instance::Instance::Primary(guard) => guard,
+    };
+
     let storage = storage::StoragePaths::resolve();
     let cfg = storage.load_config();
     let icon = build_app_icon();
 
-    let cli_immersive = args.iter().any(|a| a == "--immersive");
     let cli_settings = args.iter().any(|a| a == "--settings");
     let cli_profile = args.iter().any(|a| a == "--profile");
     let cli_updated = args.iter().any(|a| a == "--updated");
+    let cli_overlay = args.iter().any(|a| a == "--overlay");
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("OLauncher")
@@ -66,7 +95,9 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([860.0, 560.0])
         .with_icon(icon);
 
-    if cfg.start_in_immersive || cli_immersive {
+    if cli_background {
+        viewport = viewport.with_visible(false);
+    } else if cfg.start_in_immersive || cli_immersive {
         viewport = viewport.with_fullscreen(true);
     }
 
@@ -97,6 +128,8 @@ fn main() -> eframe::Result<()> {
                 cli_settings,
                 cli_profile,
                 cli_updated,
+                cli_overlay,
+                cli_background,
             )))
         }),
     )

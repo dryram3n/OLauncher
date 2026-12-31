@@ -1,6 +1,6 @@
 use crate::audio::UiSound;
 use crate::models::{
-    AppConfig, CursorShape, DriveInfo, GameEntry, GameSource, GpuBackend, LibraryData,
+    AppConfig, AppLanguage, CursorShape, DriveInfo, GameEntry, GameSource, GpuBackend, LibraryData,
     ParticleStyle, QualityMode, ShaderStyle, SoundProfile, StartupView, ThemeConfig,
 };
 use crate::progression::{
@@ -322,6 +322,36 @@ pub fn render_settings_view(
                         }
 
                         ui.add_space(16.0);
+                        section_title(ui, "LANGUAGE (BETA)", &theme);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Language (Beta):");
+                            egui::ComboBox::from_id_salt("app_language_combo")
+                                .selected_text(config.language.label())
+                                .width(160.0)
+                                .show_ui(ui, |ui| {
+                                    for &lang in AppLanguage::ALL {
+                                        if ui
+                                            .selectable_value(
+                                                &mut config.language,
+                                                lang,
+                                                lang.label(),
+                                            )
+                                            .changed()
+                                        {
+                                            act.dirty_config = true;
+                                            act.sound_toggle = true;
+                                        }
+                                    }
+                                });
+                        });
+                        ui.label(
+                            RichText::new("Filters game tips, Steam News, and patch notes to match this language (hiding non-matching entries such as Russian/Cyrillic or CJK). Additional languages and translation will be added later.")
+                                .font(body_font(11.0))
+                                .color(rgb(theme.text_muted)),
+                        );
+
+                        ui.add_space(16.0);
                         section_title(ui, "UPDATES & VERSION", &theme);
                         ui.add_space(6.0);
                         ui.label(
@@ -381,7 +411,7 @@ pub fn render_settings_view(
                             act.dirty_config = true;
                             act.sound_toggle = true;
                         }
-                        if ui.checkbox(&mut config.confirm_before_delete, "Require confirmation before cleanup/deleting entries").changed() {
+                        if ui.checkbox(&mut config.confirm_before_delete, "Require confirmation before cleanup or deleting a custom entry").changed() {
                             act.dirty_config = true;
                             act.sound_toggle = true;
                         }

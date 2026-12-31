@@ -47,6 +47,7 @@ pub fn render_cleanup_modal(
     ctx: &egui::Context,
     state: &mut CleanupModalState,
     theme: &ThemeConfig,
+    confirm_required: bool,
 ) -> CleanupModalAction {
     let mut act = CleanupModalAction::default();
     if !state.open {
@@ -235,7 +236,11 @@ pub fn render_cleanup_modal(
                         format!("Recycle & Clean ({selected_count})...")
                     };
                     if ui.add_enabled(can_run, egui::Button::new(RichText::new(btn_txt).color(rgb([246, 138, 138])))).clicked() {
-                        state.confirm_step = true;
+                        if confirm_required {
+                            state.confirm_step = true;
+                        } else {
+                            act.execute_cleanup = true;
+                        }
                     }
                     if ui.button("Close").clicked() {
                         act.close = true;

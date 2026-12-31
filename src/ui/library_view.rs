@@ -487,7 +487,12 @@ pub fn render_library_main(
             .width(136.0)
             .show_ui(ui, |ui| {
                 for &m in SortMode::ALL {
-                    ui.selectable_value(&mut config.sort_mode, m, m.label());
+                    if ui
+                        .selectable_value(&mut config.sort_mode, m, m.label())
+                        .clicked()
+                    {
+                        ui.close();
+                    }
                 }
             });
 
@@ -560,9 +565,17 @@ pub fn render_library_main(
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
-                RichText::new(format!("{} GAMES", filtered_indices.len()))
-                    .font(mono_font(10.5))
-                    .color(rgb(theme.text_muted)),
+                RichText::new(format!(
+                    "{} {}",
+                    filtered_indices.len(),
+                    if filtered_indices.len() == 1 {
+                        "GAME"
+                    } else {
+                        "GAMES"
+                    }
+                ))
+                .font(mono_font(10.5))
+                .color(rgb(theme.text_muted)),
             );
         });
     });

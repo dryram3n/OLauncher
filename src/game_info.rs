@@ -1,4 +1,4 @@
-use crate::models::{DriveInfo, GameEntry, GameSource};
+use crate::models::{AppLanguage, DriveInfo, GameEntry, GameSource};
 use crate::net::get_json;
 use crate::storage::{now_epoch, read_json, write_json_atomic};
 use serde::{Deserialize, Serialize};
@@ -241,7 +241,73 @@ pub fn clean_query_title(raw: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn is_non_latin_script_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0370..=0x03FF // Greek and Coptic
+            | 0x0400..=0x052F // Cyrillic and Cyrillic Supplement
+            | 0x0530..=0x058F // Armenian
+            | 0x0590..=0x05FF // Hebrew
+            | 0x0600..=0x06FF // Arabic
+            | 0x0750..=0x077F // Arabic Supplement
+            | 0x08A0..=0x08FF // Arabic Extended-A
+            | 0x0900..=0x0DFF // Indic scripts (Devanagari through Sinhala)
+            | 0x0E00..=0x0E7F // Thai
+            | 0x0E80..=0x0EFF // Lao
+            | 0x10A0..=0x10FF // Georgian
+            | 0x1C80..=0x1C8F // Cyrillic Extended-C
+            | 0x2DE0..=0x2DFF // Cyrillic Extended-A
+            | 0x3040..=0x30FF // Hiragana and Katakana
+            | 0x3130..=0x318F // Hangul Compatibility Jamo
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xA640..=0xA69F // Cyrillic Extended-B
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFB50..=0xFDFF // Arabic Presentation Forms-A
+            | 0xFE70..=0xFEFF // Arabic Presentation Forms-B
+    )
+}
+
+/// Returns true if the given text appears compatible with `lang`.
+/// For English, rejects text containing non-Latin script runs (for example Russian/Cyrillic,
+/// CJK, Japanese Kana, Korean Hangul, Arabic, Hebrew, Greek, Thai, or Indic scripts) while
+/// still allowing Latin accents and symbols (like TM, e, u, or a single stray symbol).
+pub fn text_matches_language(text: &str, lang: AppLanguage) -> bool {
+    match lang {
+        AppLanguage::English => {
+            let mut alpha_count = 0usize;
+            let mut foreign_count = 0usize;
+            for c in text.chars() {
+                if c.is_alphabetic() {
+                    alpha_count += 1;
+                    if is_non_latin_script_char(c) {
+                        foreign_count += 1;
+                    }
+                }
+            }
+            if foreign_count == 0 {
+                return true;
+            }
+            if foreign_count >= 2 {
+                return false;
+            }
+            // Single non-Latin letter: allow in longer English strings (e.g. a lone symbol like pi).
+            alpha_count > 4
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn fetch_game_info(game: &GameEntry, known_appid: Option<&str>) -> CachedGameInfo {
+    fetch_game_info_for_language(game, known_appid, AppLanguage::default())
+}
+
+pub fn fetch_game_info_for_language(
+    game: &GameEntry,
+    known_appid: Option<&str>,
+    language: AppLanguage,
+) -> CachedGameInfo {
     let mut info = CachedGameInfo {
         game_id: game.id.clone(),
         title: game.title.clone(),
@@ -270,10 +336,12 @@ pub fn fetch_game_info(game: &GameEntry, known_appid: Option<&str>) -> CachedGam
         let players_url = format!(
             "https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={appid}"
         );
-        let details_url =
-            format!("https://store.steampowered.com/api/appdetails?appids={appid}&l=english&cc=US");
+        let lang_param = language.steam_api_name();
+        let details_url = format!(
+            "https://store.steampowered.com/api/appdetails?appids={appid}&l={lang_param}&cc=US"
+        );
         let news_url = format!(
-            "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={appid}&count=4&maxlength=240&format=json"
+            "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid={appid}&count=12&maxlength=240&l={lang_param}&format=json"
         );
 
         // Fetch live player count, Steam Store details, and latest patch notes concurrently on 3 threads
@@ -297,7 +365,10 @@ pub fn fetch_game_info(game: &GameEntry, known_appid: Option<&str>) -> CachedGam
                 .and_then(|a| a.get("newsitems"))
                 .and_then(|n| n.as_array())
         {
-            for item in arr.iter().take(4) {
+            for item in arr {
+                if info.news_items.len() >= 4 {
+                    break;
+                }
                 let title = item
                     .get("title")
                     .and_then(|v| v.as_str())
@@ -308,6 +379,7 @@ pub fn fetch_game_info(game: &GameEntry, known_appid: Option<&str>) -> CachedGam
                 }
                 let date_ts = item.get("date").and_then(|v| v.as_u64()).unwrap_or(0);
                 let contents = item.get("contents").and_then(|v| v.as_str()).unwrap_or("");
+                let summary = strip_html_to_text(contents);
                 let url = item
                     .get("url")
                     .and_then(|v| v.as_str())
@@ -317,10 +389,16 @@ pub fn fetch_game_info(game: &GameEntry, known_appid: Option<&str>) -> CachedGam
                     .get("feedlabel")
                     .and_then(|v| v.as_str())
                     .unwrap_or("Steam News");
+                if !text_matches_language(title, language)
+                    || !text_matches_language(&summary, language)
+                    || !text_matches_language(feed, language)
+                {
+                    continue;
+                }
                 info.news_items.push(GameNewsItem {
                     title: title.to_string(),
                     date_label: format_epoch_short(date_ts),
-                    summary: strip_html_to_text(contents),
+                    summary,
                     url,
                     source: feed.to_string(),
                 });
@@ -580,7 +658,7 @@ pub struct WikiSummary {
     pub image_url: Option<String>,
 }
 
-fn fetch_pcgamingwiki_info(title: &str) -> Option<PcgwParsedInfo> {
+fn resolve_pcgamingwiki_page(title: &str) -> Option<String> {
     let encoded = crate::launcher::url_encode_segment(title.trim());
     if encoded.is_empty() {
         return None;
@@ -607,7 +685,11 @@ fn fetch_pcgamingwiki_info(title: &str) -> Option<PcgwParsedInfo> {
             best_page = Some((sim, page_title.to_string()));
         }
     }
-    let (_, page_title) = best_page?;
+    best_page.map(|(_, page_title)| page_title)
+}
+
+fn fetch_pcgamingwiki_page(title: &str) -> Option<(String, String)> {
+    let page_title = resolve_pcgamingwiki_page(title)?;
     let page_enc = crate::launcher::url_encode_segment(&page_title);
     let parse_url = format!(
         "https://www.pcgamingwiki.com/w/api.php?action=parse&page={page_enc}&redirects=1&prop=wikitext&format=json"
@@ -616,8 +698,220 @@ fn fetch_pcgamingwiki_info(title: &str) -> Option<PcgwParsedInfo> {
     if p_status != 200 {
         return None;
     }
-    let wikitext = p_json.get("parse")?.get("wikitext")?.get("*")?.as_str()?;
-    Some(parse_pcgamingwiki_wikitext(wikitext))
+    let wikitext = p_json
+        .get("parse")?
+        .get("wikitext")?
+        .get("*")?
+        .as_str()?
+        .to_string();
+    Some((page_title, wikitext))
+}
+
+fn fetch_pcgamingwiki_info(title: &str) -> Option<PcgwParsedInfo> {
+    let (_, wikitext) = fetch_pcgamingwiki_page(title)?;
+    Some(parse_pcgamingwiki_wikitext(&wikitext))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PcgwTips {
+    pub page_title: String,
+    pub page_url: String,
+    pub tips: Vec<String>,
+}
+
+/// Free tips from PCGamingWiki: pulls short "Essential improvements" / "Issues fixed"
+/// entries from the game's PCGamingWiki page (no API key needed).
+pub fn fetch_pcgamingwiki_tips(title: &str) -> Option<PcgwTips> {
+    let (page_title, wikitext) = fetch_pcgamingwiki_page(title)?;
+    let page_url = format!(
+        "https://www.pcgamingwiki.com/wiki/{}",
+        crate::launcher::url_encode_segment(&page_title.replace(' ', "_"))
+    );
+    let tips = extract_pcgamingwiki_tips(&wikitext);
+    Some(PcgwTips {
+        page_title,
+        page_url,
+        tips,
+    })
+}
+
+/// Split a MediaWiki template body on top-level `|` delimiters, ignoring pipes inside
+/// nested `[[...]]` links or `{{...}}` templates.
+fn split_template_params(body: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = body.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut brace_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() {
+            if bytes[i] == b'{' && bytes[i + 1] == b'{' {
+                brace_depth += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'}' && bytes[i + 1] == b'}' {
+                brace_depth = (brace_depth - 1).max(0);
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'[' && bytes[i + 1] == b'[' {
+                bracket_depth += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b']' && bytes[i + 1] == b']' {
+                bracket_depth = (bracket_depth - 1).max(0);
+                i += 2;
+                continue;
+            }
+        }
+        if bytes[i] == b'|' && brace_depth == 0 && bracket_depth == 0 {
+            parts.push(&body[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts.push(&body[start..]);
+    parts
+}
+
+/// Extract short, useful tips from PCGamingWiki wikitext sections.
+pub fn extract_pcgamingwiki_tips(wt: &str) -> Vec<String> {
+    fn truncate_words(s: &str, max_chars: usize) -> String {
+        if s.chars().count() <= max_chars {
+            return s.to_string();
+        }
+        let mut out = String::new();
+        for word in s.split_whitespace() {
+            if out.chars().count() + word.chars().count() + 1 > max_chars {
+                break;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+        format!("{}...", out.trim_end_matches(['.', ',', ';']))
+    }
+    fn push_tip(list: &mut Vec<String>, sub: &str, raw: &str) {
+        let cleaned = clean_wikitext(raw);
+        let text = cleaned.trim_start_matches(['*', '#', ':', '-', ' ']).trim();
+        if text.len() < 18 || text.len() > 260 {
+            return;
+        }
+        let low = text.to_ascii_lowercase();
+        if low.starts_with("http")
+            || low.starts_with("file:")
+            || low.starts_with("category:")
+            || low.starts_with("see also")
+            || low.starts_with("external links")
+            || low.starts_with("notes")
+        {
+            return;
+        }
+        let line = if sub.is_empty() {
+            text.to_string()
+        } else {
+            format!("{sub}: {text}")
+        };
+        let line = truncate_words(&line, 190);
+        if !list.iter().any(|t| t.eq_ignore_ascii_case(&line)) {
+            list.push(line);
+        }
+    }
+    fn extract_fixbox_desc(template: &str) -> Option<String> {
+        let inner = template
+            .trim()
+            .strip_prefix("{{")
+            .unwrap_or(template)
+            .strip_suffix("}}")
+            .unwrap_or(template);
+        for part in split_template_params(inner).into_iter().skip(1) {
+            let trimmed = part.trim();
+            if let Some(eq) = trimmed.find('=') {
+                let key = trimmed[..eq].trim().to_ascii_lowercase();
+                if key == "description" {
+                    let val = trimmed[eq + 1..].trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    let mut primary: Vec<String> = Vec::new();
+    let mut fallback: Vec<String> = Vec::new();
+    let mut wanted = false;
+    let mut fallback_wanted = false;
+    let mut sub = String::new();
+    let lines: Vec<&str> = wt.lines().collect();
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let t = lines[idx].trim();
+        idx += 1;
+        if t.is_empty() {
+            continue;
+        }
+        if t.starts_with("==") && t.ends_with("==") {
+            let level = t.chars().take_while(|c| *c == '=').count();
+            let heading = clean_wikitext(t.trim_matches('=').trim());
+            let low = heading.to_ascii_lowercase();
+            if level <= 2 {
+                wanted = low.contains("essential improvement")
+                    || low.contains("performance")
+                    || low.contains("improvement");
+                fallback_wanted = !wanted
+                    && (low.contains("issues fixed")
+                        || low.contains("known issues")
+                        || low.contains("save game data"));
+                sub.clear();
+            } else if wanted {
+                sub = heading;
+            }
+            continue;
+        }
+        if wanted {
+            let low = t.to_ascii_lowercase();
+            if low.starts_with("{{fixbox") {
+                // Collect multi-line Fixbox templates so description= spanning lines still parses.
+                let mut block = t.to_string();
+                let mut depth =
+                    block.matches("{{").count() as i32 - block.matches("}}").count() as i32;
+                while depth > 0 && idx < lines.len() {
+                    let next = lines[idx].trim();
+                    idx += 1;
+                    block.push(' ');
+                    block.push_str(next);
+                    depth += next.matches("{{").count() as i32 - next.matches("}}").count() as i32;
+                }
+                if let Some(desc) = extract_fixbox_desc(&block) {
+                    push_tip(&mut primary, &sub, &desc);
+                }
+            } else if (t.starts_with('*') || t.starts_with('#')) && !t.starts_with("**") {
+                push_tip(&mut primary, &sub, t);
+            }
+        } else if fallback_wanted && t.starts_with('*') && !t.starts_with("**") {
+            push_tip(&mut fallback, &sub, t);
+        }
+    }
+
+    if primary.len() < 2 {
+        for item in fallback {
+            if !primary.iter().any(|t| t.eq_ignore_ascii_case(&item)) {
+                primary.push(item);
+            }
+            if primary.len() >= 4 {
+                break;
+            }
+        }
+    }
+    primary.truncate(4);
+    primary
 }
 
 pub fn parse_pcgamingwiki_wikitext(wt: &str) -> PcgwParsedInfo {

@@ -867,5 +867,41 @@ fn apply_update_helper_inner(args: &[String]) -> Result<(), String> {
         target.display(),
         backup.display()
     ));
+    refresh_install_metadata(&target, &version);
     Ok(())
+}
+
+/// Best-effort refresh of the Add/Remove Programs version after an in-app update so
+/// Windows Settings and the installer's "already installed" screen report the new
+/// version even if the updater's version resource is somehow unavailable.
+fn refresh_install_metadata(target: &Path, version: &str) {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+
+        let Some(parent_dir) = target.parent() else {
+            return;
+        };
+        let is_registered_target = registered_install_dir()
+            .map(|dir| same_path(&dir, parent_dir))
+            .unwrap_or(false)
+            || default_install_dir()
+                .map(|dir| same_path(&dir, parent_dir))
+                .unwrap_or(false);
+        if !is_registered_target {
+            return;
+        }
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        if let Ok(key) = hkcu.open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OLauncher",
+            KEY_SET_VALUE,
+        ) {
+            let _ = key.set_value("DisplayVersion", &version.to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (target, version);
+    }
 }

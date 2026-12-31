@@ -27,7 +27,7 @@ jobs:
         run: cargo test --locked
 
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --release --locked --bin olauncher
 
       - name: Read and verify version
         id: version
@@ -56,12 +56,13 @@ jobs:
       - name: Build per-user installer
         shell: pwsh
         run: |
-          choco install innosetup -y --no-progress
           $v = "${{ steps.version.outputs.version }}"
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          $sourceExe = (Resolve-Path "target/release/olauncher.exe").Path
-          & $iscc "/DAppVersion=$v" "/DSourceExe=$sourceExe" "installer\OLauncher.iss"
+          $payload = (Resolve-Path "target/release/olauncher.exe").Path
+          $env:OLAUNCHER_PAYLOAD = $payload
+          cargo build --release --locked --bin olauncher-setup
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/release/olauncher-setup.exe" "dist/OLauncher-Setup-v${v}.exe" -Force
 
       - name: Collect updater executable and checksums
         shell: pwsh

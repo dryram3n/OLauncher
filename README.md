@@ -41,6 +41,9 @@
 Grab the latest `OLauncher-Setup-v*.exe` from [GitHub Releases](https://github.com/dryram3n/OLauncher/releases/latest).
 
 - **No admin needed**: Installs per-user to `%LOCALAPPDATA%\Programs\OLauncher\olauncher.exe` (or any folder you pick) with no UAC prompt. The path is saved under `HKCU\Software\OLauncher\InstallPath`.
+- **Installer options**: Pick the install folder, choose whether to create Desktop and Start Menu shortcuts, start OLauncher with Windows, and launch it when setup finishes.
+- **Already installed?** Running setup again detects the existing copy and offers **Update** when a newer version is available, **Repair** to reinstall the same version, or **Uninstall**. Updates and repairs keep your library, settings, themes, and artwork, and copies made with the older classic installer are taken over cleanly with no duplicate Apps entry. If the installed version is newer than the setup you launched, setup won't downgrade it.
+- **Uninstall**: Use Windows Settings > Apps > OLauncher > Uninstall, or run `olauncher.exe --uninstall`. Setup asks before deleting `%APPDATA%\OLauncher`; by default your settings and library are kept.
 - **Auto-update**: Installed copies check GitHub Releases at most once every 24 hours on startup (you can toggle this or check manually in `Customize > General > Updates & Version`). Updates download to `%LOCALAPPDATA%\OLauncher\updates`, verify against `SHA256SUMS.txt`, and wait until you click **Install & Restart**.
 - **Safe swap**: On restart, a helper waits for OLauncher to close, re-verifies the binary, keeps the old build as `olauncher.exe.bak`, swaps in the new one, and relaunches. Logs go to `%LOCALAPPDATA%\OLauncher\updates\update.log`.
 - **Portable zip**: Every release also ships `OLauncher-v*-win64.zip`. Portable builds still check for updates and save the new `olauncher.exe` in the updates folder for you to swap manually.
@@ -53,6 +56,9 @@ Patch notes in the update popup come straight from the GitHub Release body.
 - `--immersive`: Open straight into Big Picture mode.
 - `--profile`: Open straight into the Profile screen.
 - `--settings`: Open straight into settings.
+- `--uninstall [--silent] [--purge]`: Open the OLauncher uninstaller (`--silent` runs headless, `--purge` also deletes `%APPDATA%\OLauncher`).
+- `olauncher-setup.exe --silent [--dir <folder>] [--no-desktop] [--no-start-menu] [--startup] [--launch]`: Run setup headless (installs, or updates/repairs an existing copy).
+- `olauncher-setup.exe --silent --uninstall [--purge] [--dir <folder>]`: Run the setup uninstaller headless.
 
 ## Shortcuts
 

@@ -798,44 +798,69 @@ fn unlock_chip(
     theme: &ThemeConfig,
 ) {
     let fg = if unlocked { color } else { theme.text_muted };
-    egui::Frame::new()
-        .fill(if unlocked {
-            rgba(color, 0.14)
-        } else {
-            rgba(theme.surface_elevated, 0.42)
-        })
-        .stroke(Stroke::new(
-            1.0,
-            if unlocked {
-                rgba(color, 0.65)
-            } else {
-                rgba(theme.border, 0.35)
-            },
-        ))
-        .corner_radius(CornerRadius::same(9))
-        .inner_margin(egui::Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(if unlocked { "OPEN" } else { "LOCKED" })
-                        .font(mono_font(9.0))
-                        .color(rgb(fg)),
-                );
-                ui.label(
-                    RichText::new(name)
-                        .font(semi_font(11.5))
-                        .color(if unlocked {
+    let status = if unlocked { "OPEN" } else { "LOCKED" };
+    let req_text = format!("({req})");
+    let status_font = mono_font(9.0);
+    let name_font = semi_font(11.5);
+    let req_font = mono_font(9.5);
+
+    // Measure the chip content so the parent horizontal_wrapped layout can wrap
+    // chips to the next row instead of clipping them at the right edge.
+    let status_galley =
+        ui.painter()
+            .layout_no_wrap(status.to_owned(), status_font.clone(), Color32::WHITE);
+    let name_galley =
+        ui.painter()
+            .layout_no_wrap(name.to_owned(), name_font.clone(), Color32::WHITE);
+    let req_galley =
+        ui.painter()
+            .layout_no_wrap(req_text.clone(), req_font.clone(), Color32::WHITE);
+    let status_w = status_galley.size().x;
+    let name_w = name_galley.size().x;
+    let req_w = req_galley.size().x;
+    let row_h = status_galley
+        .size()
+        .y
+        .max(name_galley.size().y)
+        .max(req_galley.size().y);
+    let chip_w = status_w + name_w + req_w + ui.spacing().item_spacing.x * 2.0 + 22.0;
+    let chip_h = row_h + 14.0;
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(chip_w, chip_h),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            egui::Frame::new()
+                .fill(if unlocked {
+                    rgba(color, 0.14)
+                } else {
+                    rgba(theme.surface_elevated, 0.42)
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if unlocked {
+                        rgba(color, 0.65)
+                    } else {
+                        rgba(theme.border, 0.35)
+                    },
+                ))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(status).font(status_font).color(rgb(fg)));
+                        ui.label(RichText::new(name).font(name_font).color(if unlocked {
                             rgb(theme.text)
                         } else {
                             rgb(theme.text_muted)
-                        }),
-                );
-                ui.label(
-                    RichText::new(format!("({req})"))
-                        .font(mono_font(9.5))
-                        .color(rgb(theme.text_muted)),
-                );
-            });
-        });
-    let _ = Color32::TRANSPARENT;
+                        }));
+                        ui.label(
+                            RichText::new(req_text)
+                                .font(req_font)
+                                .color(rgb(theme.text_muted)),
+                        );
+                    });
+                });
+        },
+    );
 }

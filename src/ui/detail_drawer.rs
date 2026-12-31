@@ -36,6 +36,7 @@ pub fn render_detail_drawer(
     captures: &[PathBuf],
     tags_draft: &mut String,
     confirm_delete: &mut bool,
+    confirm_required: bool,
     art: &mut ArtManager,
     theme: &ThemeConfig,
 ) -> DetailActions {
@@ -531,7 +532,11 @@ pub fn render_detail_drawer(
                     .button(RichText::new("Delete Custom Entry").color(rgb([246, 108, 108])))
                     .clicked()
                 {
-                    *confirm_delete = true;
+                    if confirm_required {
+                        *confirm_delete = true;
+                    } else {
+                        act.remove_entry = true;
+                    }
                 }
             }
 
