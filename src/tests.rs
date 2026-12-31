@@ -1502,14 +1502,59 @@ fn updater_release_json_requires_https_exe_and_checksum() {
 }
 
 #[test]
+fn updater_patch_notes_markdown_is_cleaned_for_display() {
+    use crate::updater::{ReleaseNoteBlock, parse_release_notes};
+
+    let notes = "<!-- hidden release template -->\n\
+## What's New\n\
+\n\
+- **Faster scanning** with [improved detection](https://example.com) and `code` markers\n\
+* Fixed a crash on startup\n\
+\n\
+### Fixes\n\
+1. Improved *auto-update* reliability\n\
+2. Polished the update popup\n\
+\n\
+Plain paragraph with __emphasis__ and <https://example.com>.\n\
+\n\
+---\n\
+**Full Changelog**: https://github.com/example/repo/compare/v1...v2\n";
+
+    let blocks = parse_release_notes(notes);
+    assert_eq!(
+        blocks,
+        vec![
+            ReleaseNoteBlock::Heading("What's New".to_string()),
+            ReleaseNoteBlock::Bullet(
+                "Faster scanning with improved detection and code markers".to_string()
+            ),
+            ReleaseNoteBlock::Bullet("Fixed a crash on startup".to_string()),
+            ReleaseNoteBlock::Heading("Fixes".to_string()),
+            ReleaseNoteBlock::Bullet("Improved auto-update reliability".to_string()),
+            ReleaseNoteBlock::Bullet("Polished the update popup".to_string()),
+            ReleaseNoteBlock::Paragraph(
+                "Plain paragraph with emphasis and https://example.com.".to_string()
+            ),
+        ]
+    );
+    assert!(parse_release_notes("").is_empty());
+    assert!(parse_release_notes("**Full Changelog**: https://example.com").is_empty());
+    assert!(parse_release_notes("<!-- only a comment -->").is_empty());
+}
+
+#[test]
 #[ignore = "live network check against the published GitHub release"]
 fn live_updater_release_api_smoke() {
-    use crate::updater::{Version, fetch_latest_release, is_sha256_hex};
+    use crate::updater::{Version, fetch_latest_release, is_sha256_hex, parse_release_notes};
 
     let release = fetch_latest_release().expect("latest GitHub release should parse");
     assert!(release.version >= Version::current());
     assert!(release.exe_url.starts_with("https://"));
     assert!(
         release.exe_sha256.as_deref().is_some_and(is_sha256_hex) || release.checksum_url.is_some()
+    );
+    assert!(
+        !parse_release_notes(&release.notes).is_empty(),
+        "published release should include displayable patch notes"
     );
 }

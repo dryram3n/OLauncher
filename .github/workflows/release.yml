@@ -14,6 +14,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -78,6 +80,34 @@ jobs:
           Set-Content -Path dist/SHA256SUMS.txt -Value $lines -Encoding ascii
           Get-Content dist/SHA256SUMS.txt
 
+      - name: Prepare release notes
+        id: notes
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          $tag = "v$v"
+          $curated = "release-notes/${tag}.md"
+          if (Test-Path $curated) {
+            "path=$curated" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          $prev = (git describe --tags --abbrev=0 "$tag^" 2>$null)
+          if ($LASTEXITCODE -ne 0 -or -not $prev) { $prev = "" }
+          $lines = @("## What's New in OLauncher ${tag}", "")
+          if ($prev) {
+            $lines += "### Changes since ${prev}"
+            $commits = @(git log --no-merges --pretty=format:"- %s" "${prev}..${tag}")
+            if ($commits.Count -eq 0) { $commits = @("- Improvements and bug fixes") }
+            $lines += $commits
+            $lines += ""
+            $lines += "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${prev}...${tag}"
+          } else {
+            $lines += "- Initial release of OLauncher."
+          }
+          $path = "dist/RELEASE_NOTES.md"
+          Set-Content -Path $path -Value $lines -Encoding utf8
+          "path=$path" >> $env:GITHUB_OUTPUT
+
       - name: Publish GitHub Release
         shell: pwsh
         env:
@@ -85,6 +115,7 @@ jobs:
         run: |
           $v = "${{ steps.version.outputs.version }}"
           $tag = "v$v"
+          $notesPath = "${{ steps.notes.outputs.path }}"
           $assets = @(
             "dist/olauncher.exe",
             "dist/OLauncher-v${v}-win64.zip",
@@ -94,6 +125,7 @@ jobs:
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $tag @assets --clobber
+            gh release edit $tag --notes-file $notesPath
           } else {
-            gh release create $tag @assets --title "OLauncher v$v" --generate-notes --latest
+            gh release create $tag @assets --title "OLauncher ${tag}" --notes-file $notesPath --latest
           }

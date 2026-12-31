@@ -126,6 +126,205 @@ pub enum UpdateEvent {
     },
 }
 
+/// Clean, render-ready blocks parsed from a release's Markdown body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseNoteBlock {
+    Heading(String),
+    Bullet(String),
+    Paragraph(String),
+}
+
+fn truncate_note(text: String, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text;
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(3)).collect();
+    out.push_str("...");
+    out
+}
+
+fn flush_note_paragraph(pending: &mut Vec<String>, blocks: &mut Vec<ReleaseNoteBlock>) {
+    if pending.is_empty() {
+        return;
+    }
+    let joined = pending.join(" ");
+    pending.clear();
+    let cleaned = clean_inline_markdown(&joined);
+    if !cleaned.is_empty() {
+        blocks.push(ReleaseNoteBlock::Paragraph(truncate_note(cleaned, 500)));
+    }
+}
+
+/// Convert simple inline Markdown into clean display text: links become their labels,
+/// bold/italic/code markers are stripped, and whitespace is normalized.
+fn clean_inline_markdown(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut without_links = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let close = i + 1 + close_rel;
+                if close + 1 < chars.len() && chars[close + 1] == '(' {
+                    if let Some(close_paren_rel) = chars[close + 2..].iter().position(|&c| c == ')')
+                    {
+                        for c in &chars[i + 1..close] {
+                            without_links.push(*c);
+                        }
+                        i = close + 2 + close_paren_rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if chars[i] == '<' {
+            if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == '>') {
+                let inner: String = chars[i + 1..i + 1 + close_rel].iter().collect();
+                if inner.starts_with("http://") || inner.starts_with("https://") {
+                    without_links.push_str(&inner);
+                    i = i + 1 + close_rel + 1;
+                    continue;
+                }
+            }
+        }
+        without_links.push(chars[i]);
+        i += 1;
+    }
+
+    let mut out = String::with_capacity(without_links.len());
+    let mut iter = without_links.chars().peekable();
+    while let Some(c) = iter.next() {
+        match c {
+            '*' | '~' => {
+                if iter.peek() == Some(&c) {
+                    iter.next();
+                }
+            }
+            '_' => {
+                if iter.peek() == Some(&'_') {
+                    iter.next();
+                } else {
+                    out.push('_');
+                }
+            }
+            '`' => {}
+            '\\' => {
+                if let Some(next) = iter.peek().copied()
+                    && (next.is_ascii_punctuation())
+                {
+                    iter.next();
+                    out.push(next);
+                } else {
+                    out.push(c);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Parse a GitHub release body into clean headings, bullets, and paragraphs.
+/// Handles the lightweight Markdown used in release notes and strips HTML comments
+/// and "Full Changelog" footer lines.
+pub fn parse_release_notes(notes: &str) -> Vec<ReleaseNoteBlock> {
+    const MAX_BLOCKS: usize = 60;
+    let mut blocks: Vec<ReleaseNoteBlock> = Vec::new();
+    let mut pending: Vec<String> = Vec::new();
+    let mut in_comment = false;
+
+    for raw in notes.lines() {
+        if blocks.len() >= MAX_BLOCKS {
+            break;
+        }
+        let mut line_owned = raw.trim().to_string();
+        if in_comment {
+            if let Some(pos) = line_owned.find("-->") {
+                in_comment = false;
+                line_owned = line_owned[pos + 3..].trim().to_string();
+            } else {
+                continue;
+            }
+        }
+        while let Some(start) = line_owned.find("<!--") {
+            if let Some(end_rel) = line_owned[start + 4..].find("-->") {
+                let end = start + 4 + end_rel + 3;
+                line_owned.replace_range(start..end, "");
+            } else {
+                line_owned.truncate(start);
+                in_comment = true;
+                break;
+            }
+        }
+        let line = line_owned.trim();
+        if line.is_empty() {
+            flush_note_paragraph(&mut pending, &mut blocks);
+            continue;
+        }
+        let hash_only = line.chars().all(|c| c == '#');
+        if hash_only {
+            continue;
+        }
+        // Horizontal rules, code fences, and generated changelog footers are noise.
+        if line.chars().count() >= 3 && line.chars().all(|c| c == '-' || c == '_' || c == '*') {
+            flush_note_paragraph(&mut pending, &mut blocks);
+            continue;
+        }
+        if line.starts_with("```") {
+            flush_note_paragraph(&mut pending, &mut blocks);
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let footer = lower.trim_start_matches('*').trim_start();
+        if footer.starts_with("full changelog") || footer.starts_with("**full changelog**") {
+            flush_note_paragraph(&mut pending, &mut blocks);
+            continue;
+        }
+        if line.starts_with('#') {
+            flush_note_paragraph(&mut pending, &mut blocks);
+            let heading = clean_inline_markdown(line.trim_start_matches('#').trim());
+            if !heading.is_empty() {
+                blocks.push(ReleaseNoteBlock::Heading(truncate_note(heading, 120)));
+            }
+            continue;
+        }
+        let bullet = if let Some(rest) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("+ "))
+        {
+            Some(rest)
+        } else {
+            let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 {
+                let rest = &line[digits..];
+                rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))
+            } else {
+                None
+            }
+        };
+        if let Some(rest) = bullet {
+            flush_note_paragraph(&mut pending, &mut blocks);
+            let mut text = rest.trim();
+            for prefix in ["[ ] ", "[x] ", "[X] "] {
+                if let Some(stripped) = text.strip_prefix(prefix) {
+                    text = stripped;
+                    break;
+                }
+            }
+            let cleaned = clean_inline_markdown(text);
+            if !cleaned.is_empty() {
+                blocks.push(ReleaseNoteBlock::Bullet(truncate_note(cleaned, 500)));
+            }
+            continue;
+        }
+        pending.push(line.to_string());
+    }
+    flush_note_paragraph(&mut pending, &mut blocks);
+    blocks.truncate(MAX_BLOCKS);
+    blocks
+}
+
 pub fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }

@@ -24,6 +24,8 @@ Download the latest `OLauncher-Setup-v*.exe` from [GitHub Releases](https://gith
 - **Safe swap and rollback**: on restart a small helper waits for OLauncher to exit, verifies the staged executable again, keeps the previous build as `olauncher.exe.bak`, swaps in the new build, and relaunches. Details are logged to `%LOCALAPPDATA%\OLauncher\updates\update.log`.
 - **Portable zip**: still available on every release as `OLauncher-v*-win64.zip`. Portable builds check for updates and download the new `olauncher.exe` to the updates folder for manual replacement.
 
+Release notes shown in the in-app update popup come from the GitHub Release body. Add a curated `release-notes/vX.Y.Z.md` file to control them exactly; otherwise the workflow generates clean bullet notes from commits since the previous tag.
+
 Releases are built and published automatically by `.github/workflows/release.yml` when a `v*` tag matching `Cargo.toml` is pushed:
 
 ```powershell
