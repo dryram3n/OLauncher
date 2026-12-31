@@ -1500,3 +1500,16 @@ fn updater_release_json_requires_https_exe_and_checksum() {
     pre["prerelease"] = json!(true);
     assert!(parse_release_json(&pre).is_err());
 }
+
+#[test]
+#[ignore = "live network check against the published GitHub release"]
+fn live_updater_release_api_smoke() {
+    use crate::updater::{Version, fetch_latest_release, is_sha256_hex};
+
+    let release = fetch_latest_release().expect("latest GitHub release should parse");
+    assert!(release.version >= Version::current());
+    assert!(release.exe_url.starts_with("https://"));
+    assert!(
+        release.exe_sha256.as_deref().is_some_and(is_sha256_hex) || release.checksum_url.is_some()
+    );
+}
