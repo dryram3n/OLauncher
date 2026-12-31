@@ -1,0 +1,3259 @@
+pub mod cleanup_modal;
+pub mod components;
+pub mod detail_drawer;
+pub mod dialogs;
+pub mod drive_radar_view;
+pub mod game_info_modal;
+pub mod immersive_view;
+pub mod library_view;
+pub mod overlays;
+pub mod profile_view;
+pub mod settings_view;
+pub mod update_modal;
+
+use crate::achievements_sync::{SyncOutput, sync_external_achievements};
+use crate::artwork::ArtManager;
+use crate::audio::{AudioEngine, UiSound};
+use crate::backfill::{BackfillJob, BackfillMsg, BackfillProgress, start_backfill_job};
+use crate::captures::{detect_auto_variants, find_game_captures};
+use crate::cleanup::{
+    CleanupExecResult, CleanupScanResult, execute_cleanup, run_official_uninstaller,
+    scan_game_leftovers,
+};
+use crate::fx::backdrop::{BackdropParams, init_backdrop_pipeline, paint_backdrop};
+use crate::fx::cursor::CustomCursor;
+use crate::fx::particles::ParticleSystem;
+use crate::game_info::{CachedGameInfo, GameInfoCache, HardwareProfile, fetch_game_info};
+use crate::input::{GamepadInput, NavEvent};
+use crate::launcher::{ActiveProcess, create_desktop_shortcut, launch_game, open_install_folder};
+use crate::models::{
+    AppConfig, DriveInfo, GameSource, LaunchAction, LaunchVariant, LibraryData, LibraryViewTab,
+    QualityMode, ScanProgress, SortMode, StartupView, ThemeConfig,
+};
+use crate::progression::{
+    AchCategory, EvalSnapshot, ProfileState, evaluate_achievements, export_profile_card_png,
+    grant_xp, level_from_xp, local_now, push_unique_tracked, record_daily_login,
+    record_game_launch, record_play_session,
+};
+use crate::relocate::{
+    RelocateProgress, apply_relocate_to_game, build_drive_radar, start_relocate_job,
+};
+use crate::scanner::{ScanOutput, drives::enumerate_drives, run_full_scan};
+use crate::storage::{StoragePaths, now_epoch, process_memory_mb};
+use crate::theme::{
+    apply_preset_bundle, apply_theme_to_ctx, find_preset_by_name, install_fonts_with_selection,
+    mix_rgb, rgb, rgba,
+};
+use crate::tray::{TrayCommand, TrayController, TrayQuickGame, trim_working_set};
+use crate::ui::cleanup_modal::{CleanupModalState, render_cleanup_modal};
+use crate::ui::components::{
+    IconKind, body_font, icon_button, mono_font, paint_icon, pill_button, semi_font,
+};
+use crate::ui::detail_drawer::render_detail_drawer;
+use crate::ui::dialogs::{
+    AddCollectionDraft, AddGameDraft, render_add_collection_modal, render_add_game_modal,
+    render_scan_progress_pill,
+};
+use crate::ui::drive_radar_view::{DriveRadarAction, render_drive_radar_view};
+use crate::ui::game_info_modal::render_game_info_modal;
+use crate::ui::immersive_view::render_immersive_view;
+use crate::ui::library_view::{
+    LibraryActions, QuickFilter, SidebarStats, render_library_main, render_sidebar,
+};
+use crate::ui::overlays::{
+    PaletteAction as OverlayPaletteAction, PaletteTab, RouletteAction, RouletteState,
+    render_command_palette as render_overlay_palette, render_roulette_modal,
+};
+use crate::ui::profile_view::{AchFilterStatus, ProfileTab, render_profile_view};
+use crate::ui::settings_view::{SettingsTab, UpdateUiState, render_settings_view};
+use crate::ui::update_modal::{UpdateModalAction, render_update_modal};
+use crate::updater::{UPDATE_INTERVAL_SECS, UpdateEvent, UpdatePhase};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use eframe::egui::{self, CornerRadius, RichText, Stroke, Vec2};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivePage {
+    Library,
+    DriveRadar,
+    Profile,
+    Settings,
+}
+
+struct Toast {
+    text: String,
+    is_error: bool,
+    expires: Instant,
+}
+
+const URI_HANDOFF_SECS: u64 = 15;
+
+pub struct OLauncherApp {
+    storage: StoragePaths,
+    config: AppConfig,
+    library: LibraryData,
+    profile: ProfileState,
+    drives: Vec<DriveInfo>,
+    hw_profile: HardwareProfile,
+    active_gpu_label: String,
+    page: ActivePage,
+    settings_tab: SettingsTab,
+    profile_tab: ProfileTab,
+    ach_search: String,
+    ach_status: AchFilterStatus,
+    ach_cat: Option<AchCategory>,
+    immersive_mode: bool,
+    immersive_focus: usize,
+    immersive_scroll: f32,
+    quick_menu_open: bool,
+
+    active_tab: LibraryViewTab,
+    quick_filter: QuickFilter,
+    search_query: String,
+    search_focus_req: bool,
+    selected_game_id: Option<String>,
+    detail_open_id: Option<String>,
+    detail_tags_game_id: Option<String>,
+    detail_tags_draft: String,
+    detail_confirm_delete: bool,
+    detail_cached_id: Option<String>,
+    detail_auto_variants: Vec<LaunchVariant>,
+    detail_captures: Vec<PathBuf>,
+    last_hovered_id: Option<String>,
+
+    // System Tray, True Sleep Mode & Global Hotkey
+    tray: TrayController,
+    hidden_to_tray: bool,
+    allow_real_quit: bool,
+    sleeping_low_ram: bool,
+
+    // Roulette & Drive Radar Relocation
+    roulette: RouletteState,
+    relocate_rx: Option<Receiver<RelocateProgress>>,
+    relocate_progress: Option<RelocateProgress>,
+    relocate_targets: HashMap<String, String>,
+
+    // ? Game Info modal & cache
+    info_open_id: Option<String>,
+    info_cache: GameInfoCache,
+    info_cache_dirty: bool,
+    info_loading_ids: HashSet<String>,
+    info_tx: Sender<CachedGameInfo>,
+    info_rx: Receiver<CachedGameInfo>,
+
+    // Revo-style Cleanup modal
+    cleanup_state: CleanupModalState,
+    cleanup_scan_rx: Option<Receiver<CleanupScanResult>>,
+    cleanup_exec_rx: Option<Receiver<CleanupExecResult>>,
+
+    // Art Backfill
+    backfill_job: Option<BackfillJob>,
+    backfill_progress: Option<BackfillProgress>,
+    backfill_attempted: HashSet<String>,
+
+    // External Achievements Sync
+    ach_sync_rx: Option<Receiver<SyncOutput>>,
+
+    palette_open: bool,
+    palette_just_opened: bool,
+    palette_selected_idx: usize,
+    palette_query: String,
+    add_game_draft: AddGameDraft,
+    add_col_draft: AddCollectionDraft,
+    custom_theme_name: String,
+    reveal_api_key: bool,
+    confirm_reset_profile: bool,
+    new_scan_dir: String,
+    new_exclude_dir: String,
+
+    saved_themes: Vec<(String, ThemeConfig)>,
+    cached_art_bytes: u64,
+
+    art: ArtManager,
+    audio: AudioEngine,
+    gamepad: GamepadInput,
+    particles: ParticleSystem,
+    cursor: CustomCursor,
+    shader_ready: bool,
+
+    start_time: Instant,
+    last_frame: Instant,
+    last_mem_poll: Instant,
+    cached_ram_mb: f64,
+    hero_tint_current: [f32; 3],
+    hero_tint_blend: f32,
+
+    scan_prog_rx: Option<Receiver<ScanProgress>>,
+    scan_done_rx: Option<Receiver<ScanOutput>>,
+    scan_progress: Option<ScanProgress>,
+    shortcut_tx: Sender<Result<String, String>>,
+    shortcut_rx: Receiver<Result<String, String>>,
+    running_procs: Vec<ActiveProcess>,
+    running_ids: HashSet<String>,
+    toasts: Vec<Toast>,
+
+    // Self-update check, download and restart helper
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
+    update_phase: UpdatePhase,
+    update_modal_open: bool,
+    update_manual_check: bool,
+
+    config_dirty: bool,
+    library_dirty: bool,
+    profile_dirty: bool,
+    theme_dirty: bool,
+    font_dirty: bool,
+    library_version: u64,
+    profile_version: u64,
+    cached_filter_key: (u64, LibraryViewTab, QuickFilter, SortMode, String, bool),
+    cached_filtered: Vec<usize>,
+    cached_stats_version: u64,
+    cached_stats: SidebarStats,
+    cached_snapshot_key: (u64, u64, usize),
+    cached_snapshot: EvalSnapshot,
+    last_save: Instant,
+    last_save_err_toast: Option<Instant>,
+    last_window_size: Vec2,
+}
+
+impl OLauncherApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cli_immersive: bool,
+        cli_settings: bool,
+        cli_profile: bool,
+        cli_updated: bool,
+    ) -> Self {
+        let storage = StoragePaths::resolve();
+        let config = storage.load_config();
+        let library = storage.load_library();
+        let mut profile = storage.load_profile();
+        let info_cache = GameInfoCache::load(&storage.game_info_cache_file);
+        install_fonts_with_selection(&cc.egui_ctx, &config.font_id);
+
+        let (active_gpu_label, gpu_name_only) = if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            let info = rs.adapter.get_info();
+            let backend = format!("{:?}", info.backend);
+            (format!("{} ({backend})", info.name), info.name)
+        } else {
+            ("Software Fallback".to_string(), "Software".to_string())
+        };
+        let hw_profile = HardwareProfile::probe(&gpu_name_only);
+
+        let drives = enumerate_drives();
+        let saved_themes = storage.list_custom_themes();
+        let cached_art_bytes = storage.art_cache_size_bytes();
+        let shader_ready = init_backdrop_pipeline(cc);
+        apply_theme_to_ctx(&cc.egui_ctx, &config.theme);
+
+        let art = ArtManager::new(storage.art_cache_dir.clone());
+        let audio = AudioEngine::new();
+        let gamepad = GamepadInput::new();
+        let (shortcut_tx, shortcut_rx) = unbounded();
+        let (info_tx, info_rx) = unbounded();
+        let (update_tx, update_rx) = unbounded();
+        crate::updater::cleanup_stale_updater_files();
+
+        let startup_tab = match config.startup_view {
+            StartupView::Favorites => LibraryViewTab::Favorites,
+            StartupView::Pinned => LibraryViewTab::Pinned,
+            StartupView::Recent => LibraryViewTab::Recent,
+            _ => LibraryViewTab::All,
+        };
+        let start_in_imm = config.start_in_immersive
+            || config.startup_view == StartupView::Immersive
+            || cli_immersive;
+        let auto_scan = library.games.is_empty() && config.scanner.auto_scan_on_first_run;
+        let init_win = Vec2::new(config.window_width, config.window_height);
+        let bg_init = [
+            config.theme.accent[0] as f32,
+            config.theme.accent[1] as f32,
+            config.theme.accent[2] as f32,
+        ];
+
+        // Daily check-in + streak calculation
+        let today = local_now().ymd();
+        let (streak_xp, cur_streak, streak_inc) = record_daily_login(&mut profile, &today);
+        let init_snapshot =
+            EvalSnapshot::build(&profile, &library.games, &config, saved_themes.len());
+        let tray = TrayController::start(config.global_hotkey_enabled, Some(cc.egui_ctx.clone()));
+
+        let mut app = Self {
+            storage,
+            config,
+            library,
+            profile,
+            drives,
+            hw_profile,
+            active_gpu_label,
+            page: if cli_profile {
+                ActivePage::Profile
+            } else if cli_settings {
+                ActivePage::Settings
+            } else {
+                ActivePage::Library
+            },
+            settings_tab: SettingsTab::General,
+            profile_tab: ProfileTab::Overview,
+            ach_search: String::new(),
+            ach_status: AchFilterStatus::All,
+            ach_cat: None,
+            immersive_mode: start_in_imm,
+            immersive_focus: 0,
+            immersive_scroll: 0.0,
+            quick_menu_open: false,
+
+            active_tab: startup_tab,
+            quick_filter: QuickFilter::All,
+            search_query: String::new(),
+            search_focus_req: false,
+            selected_game_id: None,
+            detail_open_id: None,
+            detail_tags_game_id: None,
+            detail_tags_draft: String::new(),
+            detail_confirm_delete: false,
+            detail_cached_id: None,
+            detail_auto_variants: Vec::new(),
+            detail_captures: Vec::new(),
+            last_hovered_id: None,
+
+            tray,
+            hidden_to_tray: false,
+            allow_real_quit: false,
+            sleeping_low_ram: false,
+
+            roulette: RouletteState::default(),
+            relocate_rx: None,
+            relocate_progress: None,
+            relocate_targets: HashMap::new(),
+
+            info_open_id: None,
+            info_cache,
+            info_cache_dirty: false,
+            info_loading_ids: HashSet::new(),
+            info_tx,
+            info_rx,
+
+            cleanup_state: CleanupModalState::default(),
+            cleanup_scan_rx: None,
+            cleanup_exec_rx: None,
+
+            backfill_job: None,
+            backfill_progress: None,
+            backfill_attempted: HashSet::new(),
+            ach_sync_rx: None,
+
+            palette_open: false,
+            palette_just_opened: false,
+            palette_selected_idx: 0,
+            palette_query: String::new(),
+            add_game_draft: AddGameDraft::default(),
+            add_col_draft: AddCollectionDraft::default(),
+            custom_theme_name: String::new(),
+            reveal_api_key: false,
+            confirm_reset_profile: false,
+            new_scan_dir: String::new(),
+            new_exclude_dir: String::new(),
+
+            saved_themes,
+            cached_art_bytes,
+
+            art,
+            audio,
+            gamepad,
+            particles: ParticleSystem::new(),
+            cursor: CustomCursor::new(),
+            shader_ready,
+
+            start_time: Instant::now(),
+            last_frame: Instant::now(),
+            last_mem_poll: Instant::now() - Duration::from_secs(10),
+            cached_ram_mb: process_memory_mb(),
+            hero_tint_current: bg_init,
+            hero_tint_blend: 0.0,
+
+            scan_prog_rx: None,
+            scan_done_rx: None,
+            scan_progress: None,
+            shortcut_tx,
+            shortcut_rx,
+            running_procs: Vec::new(),
+            running_ids: HashSet::new(),
+            toasts: Vec::new(),
+            update_tx,
+            update_rx,
+            update_phase: UpdatePhase::Idle,
+            update_modal_open: false,
+            update_manual_check: false,
+            config_dirty: false,
+            library_dirty: false,
+            profile_dirty: streak_xp > 0,
+            theme_dirty: false,
+            font_dirty: false,
+            library_version: 1,
+            profile_version: 1,
+            cached_filter_key: (
+                0,
+                LibraryViewTab::All,
+                QuickFilter::All,
+                SortMode::TitleAsc,
+                String::new(),
+                true,
+            ),
+            cached_filtered: Vec::new(),
+            cached_stats_version: 0,
+            cached_stats: SidebarStats::default(),
+            cached_snapshot_key: (1, 1, 0),
+            cached_snapshot: init_snapshot,
+            last_save: Instant::now(),
+            last_save_err_toast: None,
+            last_window_size: init_win,
+        };
+
+        if streak_xp > 0 {
+            app.audio.play(UiSound::Streak, &app.config.audio);
+            if streak_inc {
+                app.toast(format!(
+                    "Daily Streak: {cur_streak} days! (+{streak_xp} XP)"
+                ));
+            } else {
+                app.toast(format!("Daily check-in complete (+{streak_xp} XP)"));
+            }
+        }
+        app.check_progression();
+        if cli_updated {
+            app.toast(format!(
+                "OLauncher updated to v{}.",
+                crate::updater::Version::current()
+            ));
+        }
+        app.maybe_auto_check_updates();
+
+        if auto_scan {
+            app.start_scan();
+        } else if app.config.auto_backfill_art {
+            app.start_backfill_quiet();
+        }
+        // Automatically sync Steam playtime & achievements on startup if configured and stale (> 6h) or empty
+        let has_steam_key = !app.config.steam_web_api_key.trim().is_empty();
+        let sync_stale = app.profile.last_sync_epoch == 0
+            || app.profile.external_achievements.is_empty()
+            || now_epoch().saturating_sub(app.profile.last_sync_epoch) > 6 * 3600;
+        if has_steam_key && sync_stale && !app.library.games.is_empty() {
+            app.start_achievement_sync(true);
+        }
+        app.refresh_tray_quick_games();
+        app
+    }
+
+    fn toast(&mut self, msg: impl Into<String>) {
+        self.toasts.push(Toast {
+            text: msg.into(),
+            is_error: false,
+            expires: Instant::now() + Duration::from_secs(4),
+        });
+    }
+
+    fn toast_err(&mut self, msg: impl Into<String>) {
+        self.toasts.push(Toast {
+            text: msg.into(),
+            is_error: true,
+            expires: Instant::now() + Duration::from_secs(6),
+        });
+    }
+
+    fn update_busy(&self) -> bool {
+        matches!(
+            self.update_phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Installing
+        )
+    }
+
+    fn update_status_line(&self) -> String {
+        match &self.update_phase {
+            UpdatePhase::Idle => format!(
+                "No update check has run yet. Current version: v{}.",
+                crate::updater::Version::current()
+            ),
+            UpdatePhase::Checking => "Checking GitHub Releases for updates...".to_string(),
+            UpdatePhase::UpToDate => format!(
+                "Up to date (v{} is the latest release).",
+                crate::updater::Version::current()
+            ),
+            UpdatePhase::Available(release) => {
+                format!("Update v{} is available to download.", release.version)
+            }
+            UpdatePhase::Downloading { release } => {
+                format!("Downloading v{} in the background...", release.version)
+            }
+            UpdatePhase::Ready { release, .. } => {
+                format!(
+                    "Update v{} downloaded and verified, ready to install.",
+                    release.version
+                )
+            }
+            UpdatePhase::Installing => "Installing update and restarting...".to_string(),
+            UpdatePhase::Error(e) => format!("Update failed: {e}"),
+        }
+    }
+
+    fn maybe_auto_check_updates(&mut self) {
+        if !self.config.auto_update {
+            return;
+        }
+        let last = self.config.last_update_check_epoch;
+        if last == 0 || now_epoch().saturating_sub(last) >= UPDATE_INTERVAL_SECS {
+            self.start_update_check(false);
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        match self.update_phase {
+            UpdatePhase::Ready { .. } => {
+                self.update_modal_open = true;
+                return;
+            }
+            UpdatePhase::Available(_) => {
+                if manual {
+                    self.update_modal_open = true;
+                }
+                return;
+            }
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Installing => {
+                if manual {
+                    self.toast("An update check or download is already in progress.");
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.update_manual_check = manual;
+        self.update_phase = UpdatePhase::Checking;
+        let tx = self.update_tx.clone();
+        thread::spawn(move || {
+            let res = crate::updater::check_for_update();
+            let _ = tx.send(UpdateEvent::CheckFinished(res));
+        });
+    }
+
+    fn start_update_download(&mut self, release: crate::updater::ReleaseInfo) {
+        if matches!(
+            self.update_phase,
+            UpdatePhase::Downloading { .. } | UpdatePhase::Installing
+        ) {
+            return;
+        }
+        self.update_phase = UpdatePhase::Downloading {
+            release: release.clone(),
+        };
+        let tx = self.update_tx.clone();
+        thread::spawn(move || {
+            let result = crate::updater::download_and_verify(&release);
+            let _ = tx.send(UpdateEvent::DownloadFinished { release, result });
+        });
+    }
+
+    fn install_update_now(&mut self, ctx: &egui::Context) {
+        let Some(target) = crate::updater::current_installed_exe() else {
+            self.toast_err("Auto-install is only available for the installed build.");
+            return;
+        };
+        let (release, staged) = match &self.update_phase {
+            UpdatePhase::Ready { release, staged } => (release.clone(), staged.clone()),
+            _ => return,
+        };
+        if let Err(e) = crate::updater::launch_update_helper(&staged, &target, &release.version) {
+            self.update_phase = UpdatePhase::Error(e.clone());
+            self.audio.play(UiSound::Error, &self.config.audio);
+            self.toast_err(e);
+            return;
+        }
+        self.update_phase = UpdatePhase::Installing;
+        self.flush_saves();
+        self.allow_real_quit = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn poll_updates(&mut self) {
+        let events: Vec<UpdateEvent> = self.update_rx.try_iter().collect();
+        for ev in events {
+            match ev {
+                UpdateEvent::CheckFinished(res) => {
+                    let manual = self.update_manual_check;
+                    self.update_manual_check = false;
+                    match res {
+                        Ok(Some(release)) => {
+                            self.config.last_update_check_epoch = now_epoch();
+                            self.config_dirty = true;
+                            let version = release.version.clone();
+                            self.update_phase = UpdatePhase::Available(release.clone());
+                            self.update_modal_open = true;
+                            if self.config.auto_update && crate::updater::is_installed_layout() {
+                                self.start_update_download(release);
+                            } else if manual {
+                                self.toast(format!("Update v{version} is available."));
+                            }
+                        }
+                        Ok(None) => {
+                            self.config.last_update_check_epoch = now_epoch();
+                            self.config_dirty = true;
+                            self.update_phase = UpdatePhase::UpToDate;
+                            if manual {
+                                self.toast(format!(
+                                    "OLauncher is up to date (v{}).",
+                                    crate::updater::Version::current()
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            self.update_phase = UpdatePhase::Error(e.clone());
+                            if manual {
+                                self.audio.play(UiSound::Error, &self.config.audio);
+                                self.toast_err(format!("Update check failed: {e}"));
+                            }
+                        }
+                    }
+                }
+                UpdateEvent::DownloadFinished { release, result } => match result {
+                    Ok(staged) => {
+                        let version = release.version.clone();
+                        self.update_phase = UpdatePhase::Ready { release, staged };
+                        self.update_modal_open = true;
+                        self.toast(format!(
+                            "Update v{version} downloaded and verified. Choose when to install."
+                        ));
+                    }
+                    Err(e) => {
+                        self.update_phase = UpdatePhase::Error(e.clone());
+                        self.audio.play(UiSound::Error, &self.config.audio);
+                        self.toast_err(format!("Update download failed: {e}"));
+                    }
+                },
+            }
+        }
+    }
+
+    fn mark_library_dirty(&mut self) {
+        self.library_dirty = true;
+        self.library_version = self.library_version.wrapping_add(1);
+    }
+
+    fn mark_profile_dirty(&mut self) {
+        self.profile_dirty = true;
+        self.profile_version = self.profile_version.wrapping_add(1);
+    }
+
+    fn check_progression(&mut self) {
+        let out = evaluate_achievements(
+            &mut self.profile,
+            &self.library.games,
+            &self.config,
+            self.saved_themes.len(),
+        );
+        if !out.newly_unlocked.is_empty() || out.leveled_up_to.is_some() {
+            self.mark_profile_dirty();
+        }
+        if let Some(lv) = out.leveled_up_to {
+            self.audio.play(UiSound::LevelUp, &self.config.audio);
+            self.toast(format!(
+                "LEVEL UP! You reached Level {lv} - check Unlockables!"
+            ));
+        } else if !out.newly_unlocked.is_empty() {
+            self.audio.play(UiSound::Achievement, &self.config.audio);
+        }
+        let show = out.newly_unlocked.len().min(3);
+        for (title, _rarity, xp) in out.newly_unlocked.iter().take(show) {
+            self.toast(format!("Achievement Unlocked: {title} (+{xp} XP)"));
+        }
+        if out.newly_unlocked.len() > show {
+            self.toast(format!(
+                "...and {} more achievements unlocked!",
+                out.newly_unlocked.len() - show
+            ));
+        }
+    }
+
+    fn rebuild_running_ids(&mut self) {
+        self.running_ids.clear();
+        for p in &self.running_procs {
+            self.running_ids.insert(p.info.game_id.clone());
+        }
+    }
+
+    fn refresh_caches(&mut self) {
+        if self.cached_stats_version != self.library_version {
+            self.cached_stats = SidebarStats::compute(&self.library.games);
+            self.cached_stats_version = self.library_version;
+        }
+        let snap_key = (
+            self.library_version,
+            self.profile_version,
+            self.saved_themes.len(),
+        );
+        if self.cached_snapshot_key != snap_key {
+            self.cached_snapshot = EvalSnapshot::build(
+                &self.profile,
+                &self.library.games,
+                &self.config,
+                self.saved_themes.len(),
+            );
+            self.cached_snapshot_key = snap_key;
+        }
+        let need_filter = self.cached_filter_key.0 != self.library_version
+            || self.cached_filter_key.1 != self.active_tab
+            || self.cached_filter_key.2 != self.quick_filter
+            || self.cached_filter_key.3 != self.config.sort_mode
+            || self.cached_filter_key.4 != self.search_query
+            || self.cached_filter_key.5 != self.config.show_offline_games;
+        if need_filter {
+            self.cached_filtered = self.compute_filtered_indices();
+            self.cached_filter_key = (
+                self.library_version,
+                self.active_tab.clone(),
+                self.quick_filter,
+                self.config.sort_mode,
+                self.search_query.clone(),
+                self.config.show_offline_games,
+            );
+        }
+    }
+
+    fn sync_detail_draft(&mut self, game_id: &str) {
+        if self.detail_tags_game_id.as_deref() != Some(game_id) {
+            self.detail_tags_game_id = Some(game_id.to_string());
+            self.detail_confirm_delete = false;
+            self.detail_tags_draft = self
+                .library
+                .games
+                .iter()
+                .find(|g| g.id == game_id)
+                .map(|g| g.tags.join(", "))
+                .unwrap_or_default();
+        }
+    }
+
+    fn start_scan(&mut self) {
+        if self.scan_done_rx.is_some() {
+            return;
+        }
+        let (ptx, prx) = unbounded();
+        let (dtx, drx) = unbounded();
+        let cfg = self.config.scanner.clone();
+        let prev = self.library.games.clone();
+        self.scan_prog_rx = Some(prx);
+        self.scan_done_rx = Some(drx);
+        self.scan_progress = Some(ScanProgress {
+            stage: "Starting scan...".to_string(),
+            detail: "Enumerating local drives".to_string(),
+            progress: 0.02,
+            found_so_far: 0,
+        });
+        thread::spawn(move || {
+            let out = run_full_scan(&cfg, &prev, Some(&ptx));
+            let _ = dtx.send(out);
+        });
+    }
+
+    fn start_backfill_quiet(&mut self) {
+        if self.backfill_job.is_some() {
+            return;
+        }
+        let job = start_backfill_job(
+            self.library.games.clone(),
+            self.storage.art_cache_dir.clone(),
+            self.config.steamgriddb_api_key.clone(),
+            &self.backfill_attempted,
+        );
+        self.backfill_job = job;
+    }
+
+    fn start_backfill_manual(&mut self) {
+        if self.backfill_job.is_some() {
+            self.toast("Artwork backfill already running.");
+            return;
+        }
+        self.backfill_attempted.clear();
+        let missing_count = self
+            .library
+            .games
+            .iter()
+            .filter(|g| crate::backfill::needs_art(g))
+            .count();
+        if missing_count == 0 {
+            self.toast("All games already have cover & hero art.");
+            return;
+        }
+        self.start_backfill_quiet();
+        self.audio.play(UiSound::ModalOpen, &self.config.audio);
+        self.toast(format!(
+            "Backfilling artwork for {missing_count} game(s)..."
+        ));
+    }
+
+    fn open_game_info(&mut self, game_id: &str, force_refresh: bool) {
+        let Some(game) = self.library.games.iter().find(|g| g.id == game_id).cloned() else {
+            return;
+        };
+        let opening_new = self.info_open_id.as_deref() != Some(game_id);
+        self.info_open_id = Some(game_id.to_string());
+        if opening_new {
+            self.audio.play(UiSound::ModalOpen, &self.config.audio);
+            self.profile.total_info_views = self.profile.total_info_views.saturating_add(1);
+            let _ = grant_xp(&mut self.profile, 5, format!("Inspected {}", game.title));
+            self.mark_profile_dirty();
+            self.check_progression();
+        }
+        let now = now_epoch();
+        let fresh = self
+            .info_cache
+            .get(game_id)
+            .is_some_and(|c| c.is_fresh(now));
+        if (force_refresh || !fresh) && self.info_loading_ids.insert(game_id.to_string()) {
+            let known_appid = self
+                .info_cache
+                .get(game_id)
+                .and_then(|c| c.steam_appid.clone());
+            let tx = self.info_tx.clone();
+            thread::spawn(move || {
+                let info = fetch_game_info(&game, known_appid.as_deref());
+                let _ = tx.send(info);
+            });
+        }
+    }
+
+    fn open_cleanup_for(&mut self, game_id: &str) {
+        let Some(game) = self.library.games.iter().find(|g| g.id == game_id).cloned() else {
+            return;
+        };
+        self.cleanup_state = CleanupModalState {
+            open: true,
+            game_id: game.id.clone(),
+            game_title: game.title.clone(),
+            scanning: true,
+            ..Default::default()
+        };
+        self.audio.play(UiSound::ModalOpen, &self.config.audio);
+        let root = self.storage.root.clone();
+        let (tx, rx) = unbounded();
+        self.cleanup_scan_rx = Some(rx);
+        thread::spawn(move || {
+            let res = scan_game_leftovers(&game, &root);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn start_achievement_sync(&mut self, quiet: bool) {
+        if self.ach_sync_rx.is_some() {
+            return;
+        }
+        let games = self.library.games.clone();
+        let api_key = self.config.steam_web_api_key.clone();
+        let steam_id = self.config.steam_id_64.clone();
+        let prev = self.profile.external_achievements.clone();
+        let (tx, rx) = unbounded();
+        self.ach_sync_rx = Some(rx);
+        if !quiet {
+            self.toast("Syncing Steam playtime & launcher achievements...");
+        }
+        thread::spawn(move || {
+            let out = sync_external_achievements(&games, &api_key, &steam_id, &prev);
+            let _ = tx.send(out);
+        });
+    }
+
+    fn launch_by_id(&mut self, game_id: &str, ctx: &egui::Context) {
+        let Some(pos) = self.library.games.iter().position(|g| g.id == game_id) else {
+            return;
+        };
+        let game = self.library.games[pos].clone();
+        match launch_game(&game) {
+            Ok(proc) => {
+                self.audio.play(UiSound::Launch, &self.config.audio);
+                let entry = &mut self.library.games[pos];
+                entry.launch_count += 1;
+                entry.last_played_epoch = now_epoch();
+                self.mark_library_dirty();
+                let lv = record_game_launch(&mut self.profile, &game.title);
+                self.mark_profile_dirty();
+                if let Some(new_lv) = lv {
+                    self.audio.play(UiSound::LevelUp, &self.config.audio);
+                    self.toast(format!("LEVEL UP! Level {new_lv}"));
+                }
+                self.check_progression();
+                self.running_procs.push(proc);
+                self.rebuild_running_ids();
+                self.refresh_tray_quick_games();
+                self.toast(format!("Launched {}", game.title));
+                if self.config.minimize_on_launch {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            }
+            Err(e) => {
+                self.audio.play(UiSound::Error, &self.config.audio);
+                self.toast_err(e);
+            }
+        }
+    }
+
+    fn launch_variant_for(&mut self, game_id: &str, variant: &LaunchVariant, ctx: &egui::Context) {
+        let Some(pos) = self.library.games.iter().position(|g| g.id == game_id) else {
+            return;
+        };
+        let mut custom_game = self.library.games[pos].clone();
+        custom_game.launch = LaunchAction::Executable {
+            path: variant.exe_path.clone(),
+            args: crate::launcher::split_args(&variant.args),
+            cwd: (!variant.cwd.trim().is_empty()).then(|| variant.cwd.clone()),
+        };
+        match launch_game(&custom_game) {
+            Ok(proc) => {
+                self.audio.play(UiSound::Launch, &self.config.audio);
+                let entry = &mut self.library.games[pos];
+                entry.launch_count += 1;
+                entry.last_played_epoch = now_epoch();
+                self.mark_library_dirty();
+                let lv = record_game_launch(&mut self.profile, &custom_game.title);
+                self.mark_profile_dirty();
+                if let Some(new_lv) = lv {
+                    self.audio.play(UiSound::LevelUp, &self.config.audio);
+                    self.toast(format!("LEVEL UP! Level {new_lv}"));
+                }
+                self.check_progression();
+                self.running_procs.push(proc);
+                self.rebuild_running_ids();
+                self.refresh_tray_quick_games();
+                self.toast(format!("Launched {} ({})", custom_game.title, variant.name));
+                if self.config.minimize_on_launch {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            }
+            Err(e) => {
+                self.audio.play(UiSound::Error, &self.config.audio);
+                self.toast_err(e);
+            }
+        }
+    }
+
+    fn refresh_tray_quick_games(&self) {
+        let mut top: Vec<&crate::models::GameEntry> = self
+            .library
+            .games
+            .iter()
+            .filter(|g| g.installed && !g.hidden)
+            .collect();
+        top.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.last_played_epoch.cmp(&a.last_played_epoch))
+                .then_with(|| b.playtime_secs.cmp(&a.playtime_secs))
+        });
+        let items = top
+            .into_iter()
+            .take(5)
+            .map(|g| TrayQuickGame {
+                id: g.id.clone(),
+                title: g.title.clone(),
+            })
+            .collect();
+        self.tray.set_quick_games(items);
+    }
+
+    fn export_profile_card(&mut self) {
+        let default_dir = std::env::var("USERPROFILE")
+            .map(|h| PathBuf::from(h).join("Pictures"))
+            .unwrap_or_else(|_| {
+                self.storage
+                    .config_file
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_default()
+            });
+        let chosen = rfd::FileDialog::new()
+            .set_directory(&default_dir)
+            .set_file_name("OLauncher-Profile-Card.png")
+            .add_filter("PNG Image", &["png"])
+            .save_file();
+        if let Some(path) = chosen {
+            match export_profile_card_png(
+                &path,
+                &self.profile,
+                &self.cached_snapshot,
+                &self.library.games,
+                self.config.theme.accent,
+                self.config.theme.accent_secondary,
+            ) {
+                Ok(()) => {
+                    self.audio.play(UiSound::Notify, &self.config.audio);
+                    self.toast(format!("Saved Profile Card to {}", path.display()));
+                }
+                Err(e) => {
+                    self.audio.play(UiSound::Error, &self.config.audio);
+                    self.toast_err(e);
+                }
+            }
+        }
+    }
+
+    fn poll_tray_and_sleep(&mut self, ctx: &egui::Context, focused: bool) {
+        while let Ok(cmd) = self.tray.rx.try_recv() {
+            match cmd {
+                TrayCommand::Show => {
+                    self.hidden_to_tray = false;
+                    self.sleeping_low_ram = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::Immersive => {
+                    self.hidden_to_tray = false;
+                    self.sleeping_low_ram = false;
+                    self.immersive_mode = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::LaunchGame(id) => {
+                    self.launch_by_id(&id, ctx);
+                }
+                TrayCommand::Rescan => {
+                    self.start_scan();
+                }
+                TrayCommand::Quit => {
+                    self.allow_real_quit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        // True Sleep Mode: unload GPU texture cache & trim Windows working set when hidden or while playing unfocused
+        let should_sleep = self.config.sleep_mode_when_hidden
+            && (self.hidden_to_tray || (!focused && !self.running_procs.is_empty()));
+        if should_sleep && !self.sleeping_low_ram {
+            self.art.clear_memory_cache();
+            trim_working_set();
+            self.sleeping_low_ram = true;
+        } else if !should_sleep && self.sleeping_low_ram {
+            self.sleeping_low_ram = false;
+        }
+    }
+
+    fn poll_relocate(&mut self) {
+        let mut done_prog: Option<RelocateProgress> = None;
+        if let Some(ref rx) = self.relocate_rx {
+            while let Ok(prog) = rx.try_recv() {
+                if prog.finished {
+                    done_prog = Some(prog);
+                } else {
+                    self.relocate_progress = Some(prog);
+                }
+            }
+        }
+        if let Some(prog) = done_prog {
+            self.relocate_rx = None;
+            self.relocate_progress = None;
+            if prog.ok {
+                if let Some(g) = self.library.games.iter_mut().find(|g| g.id == prog.game_id) {
+                    apply_relocate_to_game(g, &prog);
+                    self.mark_library_dirty();
+                }
+                self.drives = enumerate_drives();
+                self.audio.play(UiSound::ScanComplete, &self.config.audio);
+                self.toast(prog.message);
+            } else {
+                self.audio.play(UiSound::Error, &self.config.audio);
+                self.toast_err(prog.message);
+            }
+        }
+    }
+
+    fn toggle_fav_by_id(&mut self, game_id: &str) {
+        if let Some(g) = self.library.games.iter_mut().find(|g| g.id == game_id) {
+            g.favorite = !g.favorite;
+            self.mark_library_dirty();
+            self.audio.play(UiSound::Favorite, &self.config.audio);
+            self.check_progression();
+        }
+    }
+
+    fn request_fetch_sgdb(&mut self, game_id: &str) {
+        if self.config.steamgriddb_api_key.trim().is_empty() {
+            if let Some(game) = self.library.games.iter().find(|g| g.id == game_id).cloned() {
+                if self.backfill_job.is_none() {
+                    let empty = HashSet::new();
+                    self.backfill_job = start_backfill_job(
+                        vec![game.clone()],
+                        self.storage.art_cache_dir.clone(),
+                        String::new(),
+                        &empty,
+                    );
+                    self.toast(format!(
+                        "Searching Steam public artwork for {}...",
+                        game.title
+                    ));
+                } else {
+                    self.toast("Artwork backfill already running.");
+                }
+            }
+            return;
+        }
+        let Some(g_clone) = self.library.games.iter().find(|g| g.id == game_id).cloned() else {
+            return;
+        };
+        if self
+            .art
+            .fetch_steamgriddb(&g_clone, &self.config.steamgriddb_api_key)
+        {
+            self.toast(format!("Fetching artwork for {}...", g_clone.title));
+        } else {
+            self.toast("Artwork fetch already queued or max concurrent reached.");
+        }
+    }
+
+    fn compute_filtered_indices(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_lowercase();
+        let show_off = self.config.show_offline_games;
+        let mut idxs: Vec<usize> = self
+            .library
+            .games
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| {
+                if !show_off && !g.installed {
+                    return false;
+                }
+                let in_tab = match &self.active_tab {
+                    LibraryViewTab::All => !g.hidden,
+                    LibraryViewTab::Favorites => !g.hidden && g.favorite,
+                    LibraryViewTab::Pinned => !g.hidden && g.pinned,
+                    LibraryViewTab::Recent => !g.hidden && g.last_played_epoch > 0,
+                    LibraryViewTab::Emulators => !g.hidden && g.source == GameSource::Emulator,
+                    LibraryViewTab::Hidden => g.hidden,
+                    LibraryViewTab::Source(s) => !g.hidden && g.source == *s,
+                    LibraryViewTab::Collection(cid) => {
+                        !g.hidden && g.collections.iter().any(|c| c == cid)
+                    }
+                    LibraryViewTab::Drive(d) => !g.hidden && g.drive.eq_ignore_ascii_case(d),
+                };
+                if !in_tab {
+                    return false;
+                }
+                let qf_ok = match self.quick_filter {
+                    QuickFilter::All => true,
+                    QuickFilter::Unplayed => g.playtime_secs == 0 && g.launch_count == 0,
+                    QuickFilter::Played => g.playtime_secs > 0 || g.launch_count > 0,
+                    QuickFilter::HasArt => g.cover_path.is_some() || g.hero_path.is_some(),
+                    QuickFilter::HighConfidence => g.confidence >= 90,
+                };
+                if !qf_ok {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                g.title.to_lowercase().contains(&q)
+                    || g.source.label().to_lowercase().contains(&q)
+                    || g.drive.to_lowercase().contains(&q)
+                    || g.tags.iter().any(|t| t.to_lowercase().contains(&q))
+                    || g.platform_tag
+                        .as_deref()
+                        .is_some_and(|p| p.to_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        let sort = self.config.sort_mode;
+        idxs.sort_by(|&a, &b| {
+            let ga = &self.library.games[a];
+            let gb = &self.library.games[b];
+            let pin_cmp = gb.pinned.cmp(&ga.pinned);
+            if pin_cmp != std::cmp::Ordering::Equal
+                && matches!(self.active_tab, LibraryViewTab::All)
+            {
+                return pin_cmp;
+            }
+            match sort {
+                SortMode::TitleAsc => ga.sort_title.cmp(&gb.sort_title),
+                SortMode::TitleDesc => gb.sort_title.cmp(&ga.sort_title),
+                SortMode::RecentlyPlayed => gb
+                    .last_played_epoch
+                    .cmp(&ga.last_played_epoch)
+                    .then_with(|| ga.sort_title.cmp(&gb.sort_title)),
+                SortMode::PlaytimeDesc => gb
+                    .playtime_secs
+                    .cmp(&ga.playtime_secs)
+                    .then_with(|| ga.sort_title.cmp(&gb.sort_title)),
+                SortMode::SizeDesc => gb
+                    .size_bytes
+                    .cmp(&ga.size_bytes)
+                    .then_with(|| ga.sort_title.cmp(&gb.sort_title)),
+                SortMode::DateAddedDesc => gb
+                    .added_epoch
+                    .cmp(&ga.added_epoch)
+                    .then_with(|| ga.sort_title.cmp(&gb.sort_title)),
+                SortMode::Source => ga
+                    .source
+                    .label()
+                    .cmp(gb.source.label())
+                    .then_with(|| ga.sort_title.cmp(&gb.sort_title)),
+                SortMode::Drive => ga
+                    .drive
+                    .cmp(&gb.drive)
+                    .then_with(|| ga.sort_title.cmp(&gb.sort_title)),
+                SortMode::ConfidenceDesc => gb
+                    .confidence
+                    .cmp(&ga.confidence)
+                    .then_with(|| ga.sort_title.cmp(&gb.sort_title)),
+            }
+        });
+
+        idxs
+    }
+
+    fn clear_art_cache_and_links(&mut self) {
+        self.art.clear_memory_cache();
+        let cache_dir = &self.storage.art_cache_dir;
+        match self.storage.clear_art_cache() {
+            Ok(n) => {
+                let mut cleared_refs = false;
+                let is_in_cache = |opt: &Option<String>| {
+                    opt.as_deref().is_some_and(|p| {
+                        Path::new(p)
+                            .parent()
+                            .is_some_and(|par| par == cache_dir.as_path())
+                    })
+                };
+                for g in &mut self.library.games {
+                    if is_in_cache(&g.cover_path) {
+                        g.cover_path = None;
+                        cleared_refs = true;
+                    }
+                    if is_in_cache(&g.hero_path) {
+                        g.hero_path = None;
+                        cleared_refs = true;
+                    }
+                    if is_in_cache(&g.icon_path) {
+                        g.icon_path = None;
+                        cleared_refs = true;
+                    }
+                }
+                if cleared_refs {
+                    self.mark_library_dirty();
+                }
+                self.cached_art_bytes = self.storage.art_cache_size_bytes();
+                self.toast(format!("Cleared {n} cached artwork files."));
+            }
+            Err(e) => {
+                self.audio.play(UiSound::Error, &self.config.audio);
+                self.toast_err(e);
+            }
+        }
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        self.poll_updates();
+        if self.art.drain_loaded(ctx) {
+            if !self.art.extracted_icons.is_empty() {
+                let icons: Vec<(String, String)> = self.art.extracted_icons.drain().collect();
+                for (key, icon_path) in icons {
+                    if let Some(id) = key.strip_prefix("cov:")
+                        && let Some(g) = self.library.games.iter_mut().find(|g| g.id == id)
+                        && g.icon_path.is_none()
+                    {
+                        g.icon_path = Some(icon_path);
+                        self.mark_library_dirty();
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+
+        // SteamGridDB fetch completions
+        let sgdb_results: Vec<_> = self.art.sgdb_rx.try_iter().collect();
+        for res in sgdb_results {
+            self.art.mark_sgdb_done(&res.game_id);
+            let mut toast_msg = None;
+            let mut is_err = false;
+            if let Some(g) = self.library.games.iter_mut().find(|g| g.id == res.game_id) {
+                let mut updated = false;
+                if let Some(c) = res.cover_path {
+                    g.cover_path = Some(c);
+                    updated = true;
+                }
+                if let Some(h) = res.hero_path {
+                    g.hero_path = Some(h);
+                    updated = true;
+                }
+                if updated {
+                    self.art.invalidate_game(&res.game_id);
+                    toast_msg = Some(format!("Updated artwork for {}", g.title));
+                    self.mark_library_dirty();
+                    self.cached_art_bytes = self.storage.art_cache_size_bytes();
+                } else if let Some(err) = res.error {
+                    toast_msg = Some(err);
+                    is_err = true;
+                }
+            }
+            if let Some(msg) = toast_msg {
+                if is_err {
+                    self.audio.play(UiSound::Error, &self.config.audio);
+                    self.toast_err(msg);
+                } else {
+                    self.toast(msg);
+                }
+            }
+        }
+
+        // Backfill worker updates
+        if let Some(ref job) = self.backfill_job {
+            let msgs: Vec<BackfillMsg> = job.rx.try_iter().collect();
+            let mut done_all = false;
+            let mut total_updated = 0usize;
+            for msg in msgs {
+                match msg {
+                    BackfillMsg::Progress(p) => {
+                        if p.finished {
+                            done_all = true;
+                            total_updated = p.updated;
+                        } else {
+                            self.backfill_progress = Some(p);
+                        }
+                    }
+                    BackfillMsg::Item(item) => {
+                        self.backfill_attempted.insert(item.game_id.clone());
+                        let mut changed = false;
+                        if let Some(g) =
+                            self.library.games.iter_mut().find(|g| g.id == item.game_id)
+                        {
+                            if let Some(c) = item.cover_path {
+                                g.cover_path = Some(c);
+                                changed = true;
+                            }
+                            if let Some(h) = item.hero_path {
+                                g.hero_path = Some(h);
+                                changed = true;
+                            }
+                            if let Some(sid) = item.matched_steam_appid {
+                                self.info_cache.set_steam_appid(&g.id, &g.title, sid);
+                                self.info_cache_dirty = true;
+                            }
+                        }
+                        if changed {
+                            self.art.invalidate_game(&item.game_id);
+                            self.mark_library_dirty();
+                            self.profile.total_art_backfilled =
+                                self.profile.total_art_backfilled.saturating_add(1);
+                            let _ = grant_xp(&mut self.profile, 15, "Backfilled missing artwork");
+                            self.mark_profile_dirty();
+                        }
+                    }
+                }
+            }
+            if done_all {
+                self.backfill_job = None;
+                self.backfill_progress = None;
+                if total_updated > 0 {
+                    self.cached_art_bytes = self.storage.art_cache_size_bytes();
+                    self.audio.play(UiSound::ScanComplete, &self.config.audio);
+                    self.toast(format!(
+                        "Artwork backfill complete: updated {total_updated} game(s)."
+                    ));
+                    self.check_progression();
+                }
+            }
+        }
+
+        // Game Info ? responses
+        let info_items: Vec<CachedGameInfo> = self.info_rx.try_iter().collect();
+        for item in info_items {
+            self.info_loading_ids.remove(&item.game_id);
+            self.info_cache.insert(item);
+            self.info_cache_dirty = true;
+        }
+
+        // Cleanup scan response
+        if let Some(ref rx) = self.cleanup_scan_rx
+            && let Ok(scan) = rx.try_recv()
+        {
+            self.cleanup_scan_rx = None;
+            self.cleanup_state.scanning = false;
+            self.cleanup_state.scan_result = Some(scan);
+        }
+
+        // Cleanup exec response
+        if let Some(ref rx) = self.cleanup_exec_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.cleanup_exec_rx = None;
+            self.cleanup_state.executing = false;
+            let gid = self.cleanup_state.game_id.clone();
+            let gtitle = self.cleanup_state.game_title.clone();
+            if self.cleanup_state.remove_from_library
+                && let Some(pos) = self.library.games.iter().position(|g| g.id == gid)
+            {
+                let old_play = self.library.games[pos].playtime_secs;
+                self.profile.historical_playtime_secs = self
+                    .profile
+                    .historical_playtime_secs
+                    .saturating_add(old_play);
+                self.library.games.remove(pos);
+                self.art.invalidate_game(&gid);
+                if self.detail_open_id.as_deref() == Some(&gid) {
+                    self.detail_open_id = None;
+                }
+                if self.selected_game_id.as_deref() == Some(&gid) {
+                    self.selected_game_id = None;
+                }
+                self.mark_library_dirty();
+            }
+            if res.items_deleted > 0 {
+                self.profile.total_cleanups = self.profile.total_cleanups.saturating_add(1);
+                self.profile.total_bytes_cleaned = self
+                    .profile
+                    .total_bytes_cleaned
+                    .saturating_add(res.bytes_reclaimed);
+                let _ = grant_xp(&mut self.profile, 75, format!("Cleaned {gtitle}"));
+                self.mark_profile_dirty();
+                self.check_progression();
+            }
+            self.cached_art_bytes = self.storage.art_cache_size_bytes();
+            self.audio.play(UiSound::Cleanup, &self.config.audio);
+            self.cleanup_state.exec_result = Some(res);
+        }
+
+        // External achievements & Steam playtime sync response
+        if let Some(ref rx) = self.ach_sync_rx
+            && let Ok(out) = rx.try_recv()
+        {
+            self.ach_sync_rx = None;
+            let delta = out.newly_unlocked_delta;
+            if let Some(resolved) = out.resolved_steam_id64
+                && self.config.steam_id_64 != resolved
+            {
+                self.config.steam_id_64 = resolved;
+                self.config_dirty = true;
+            }
+            if !out.steam_playtime_by_appid.is_empty() {
+                let mut playtime_updated = false;
+                for g in &mut self.library.games {
+                    if g.source == GameSource::Steam
+                        && let Some(ref sid) = g.source_id
+                        && let Some(&steam_secs) = out.steam_playtime_by_appid.get(sid)
+                        && steam_secs > g.playtime_secs
+                    {
+                        g.playtime_secs = steam_secs;
+                        playtime_updated = true;
+                    }
+                }
+                if playtime_updated {
+                    self.mark_library_dirty();
+                }
+            }
+            if out.steam_owned_count > 0 {
+                self.profile.steam_owned_games_count = out.steam_owned_count;
+                self.profile.steam_uninstalled_playtime_secs = out.steam_uninstalled_playtime_secs;
+            }
+            let steam_msg = out
+                .statuses
+                .iter()
+                .find(|s| s.source == "Steam")
+                .map(|s| s.status.clone())
+                .unwrap_or_default();
+            let total_unlocked: usize = out.games.iter().map(|g| g.unlocked_count).sum();
+            self.profile.external_achievements = out.games;
+            self.profile.external_sync_status = out.statuses;
+            self.profile.last_sync_epoch = now_epoch();
+            if delta > 0 {
+                let xp_gain = ((delta as u64) * 10).min(2000);
+                let _ = grant_xp(
+                    &mut self.profile,
+                    xp_gain,
+                    format!("Synced {delta} external achievements"),
+                );
+            }
+            self.mark_profile_dirty();
+            self.check_progression();
+            if steam_msg.contains("rejected")
+                || steam_msg.contains("error")
+                || steam_msg.contains("private")
+            {
+                self.audio.play(UiSound::Error, &self.config.audio);
+                self.toast_err(steam_msg);
+            } else {
+                self.audio.play(UiSound::ScanComplete, &self.config.audio);
+                self.toast(if delta > 0 {
+                    format!(
+                        "Steam synced: {total_unlocked} unlocked (+{delta} new) & playtime updated."
+                    )
+                } else {
+                    format!("Steam sync complete ({total_unlocked} unlocked).")
+                });
+            }
+        }
+
+        // Background desktop shortcut completions
+        while let Ok(res) = self.shortcut_rx.try_recv() {
+            match res {
+                Ok(path) => {
+                    self.profile.total_shortcuts_created =
+                        self.profile.total_shortcuts_created.saturating_add(1);
+                    let _ = grant_xp(&mut self.profile, 20, "Created game desktop shortcut");
+                    self.mark_profile_dirty();
+                    self.check_progression();
+                    self.toast(format!("Shortcut saved: {path}"));
+                }
+                Err(e) => {
+                    self.audio.play(UiSound::Error, &self.config.audio);
+                    self.toast_err(e);
+                }
+            }
+        }
+
+        // Scan progress
+        if let Some(ref rx) = self.scan_prog_rx {
+            while let Ok(p) = rx.try_recv() {
+                self.scan_progress = Some(p);
+            }
+        }
+        if let Some(ref rx) = self.scan_done_rx
+            && let Ok(output) = rx.try_recv()
+        {
+            self.scan_done_rx = None;
+            self.scan_prog_rx = None;
+            self.scan_progress = None;
+            let count = output.games.len();
+            self.library.games = output.games;
+            self.drives = output.drives;
+            self.config.scanner.last_scan_epoch = now_epoch();
+            self.mark_library_dirty();
+            self.config_dirty = true;
+            self.profile.total_scans = self.profile.total_scans.saturating_add(1);
+            let _ = grant_xp(&mut self.profile, 30, format!("Scanned {count} games"));
+            self.mark_profile_dirty();
+            self.check_progression();
+            self.audio.play(UiSound::ScanComplete, &self.config.audio);
+            self.toast(format!(
+                "Scan complete: {count} games unified across {} drives in {:.1}s",
+                self.drives.len(),
+                output.duration_ms as f64 / 1000.0
+            ));
+            if self.config.auto_backfill_art {
+                self.start_backfill_quiet();
+            }
+        }
+
+        // Monitor running processes
+        let mut finished = Vec::new();
+        for (idx, proc) in self.running_procs.iter_mut().enumerate() {
+            if proc.is_uri_handoff {
+                if proc.started_at.elapsed().as_secs() >= URI_HANDOFF_SECS {
+                    finished.push((
+                        idx,
+                        proc.info.game_id.clone(),
+                        proc.info.title.clone(),
+                        0u64,
+                    ));
+                }
+            } else if let Some(ref mut child) = proc.child {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        let elapsed = proc.started_at.elapsed().as_secs();
+                        finished.push((
+                            idx,
+                            proc.info.game_id.clone(),
+                            proc.info.title.clone(),
+                            elapsed,
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        finished.push((
+                            idx,
+                            proc.info.game_id.clone(),
+                            proc.info.title.clone(),
+                            0u64,
+                        ));
+                    }
+                }
+            }
+        }
+        if !finished.is_empty() {
+            for (idx, gid, title, elapsed) in finished.into_iter().rev() {
+                self.running_procs.remove(idx);
+                if elapsed >= 10
+                    && let Some(g) = self.library.games.iter_mut().find(|g| g.id == gid)
+                {
+                    g.playtime_secs += elapsed;
+                    self.mark_library_dirty();
+                    self.profile.total_sessions_tracked =
+                        self.profile.total_sessions_tracked.saturating_add(1);
+                    let mins = (elapsed / 60).max(1);
+                    let play_xp = (mins * 4).min(400);
+                    let _ = grant_xp(
+                        &mut self.profile,
+                        play_xp,
+                        format!("Played {title} ({mins}m)"),
+                    );
+                    record_play_session(
+                        &mut self.profile,
+                        &title,
+                        now_epoch().saturating_sub(elapsed),
+                        elapsed,
+                        play_xp,
+                    );
+                    self.mark_profile_dirty();
+                    if elapsed >= 60 {
+                        self.toast(format!(
+                            "Closed {title} (+{}m, +{play_xp} XP)",
+                            elapsed / 60
+                        ));
+                    }
+                }
+            }
+            self.rebuild_running_ids();
+            self.check_progression();
+        }
+
+        self.poll_relocate();
+
+        // Expire toasts
+        self.toasts.retain(|t| t.expires > Instant::now());
+
+        // Throttled atomic saves
+        let retry_interval = if self.last_save_err_toast.is_some() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(900)
+        };
+        if (self.config_dirty || self.library_dirty || self.profile_dirty || self.info_cache_dirty)
+            && self.last_save.elapsed() > retry_interval
+        {
+            self.flush_saves();
+        }
+
+        // Poll RAM footprint every 3s
+        if self.last_mem_poll.elapsed() > Duration::from_secs(3) {
+            self.cached_ram_mb = process_memory_mb();
+            self.last_mem_poll = Instant::now();
+        }
+    }
+
+    fn flush_saves(&mut self) {
+        let mut any_err: Option<String> = None;
+        if self.config_dirty {
+            match self.storage.save_config(&self.config) {
+                Ok(()) => self.config_dirty = false,
+                Err(e) => any_err = Some(format!("Config save failed (will retry): {e}")),
+            }
+        }
+        if self.library_dirty {
+            match self.storage.save_library(&self.library) {
+                Ok(()) => self.library_dirty = false,
+                Err(e) => any_err = Some(format!("Library save failed (will retry): {e}")),
+            }
+        }
+        if self.profile_dirty {
+            match self.storage.save_profile(&self.profile) {
+                Ok(()) => self.profile_dirty = false,
+                Err(e) => any_err = Some(format!("Profile save failed (will retry): {e}")),
+            }
+        }
+        if self.info_cache_dirty {
+            match self.info_cache.save(&self.storage.game_info_cache_file) {
+                Ok(()) => self.info_cache_dirty = false,
+                Err(e) => any_err = Some(format!("Info cache save failed: {e}")),
+            }
+        }
+        self.last_save = Instant::now();
+        if let Some(msg) = any_err {
+            let should_toast = self
+                .last_save_err_toast
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(8));
+            if should_toast {
+                self.toast_err(msg);
+                self.last_save_err_toast = Some(Instant::now());
+            }
+        } else {
+            self.last_save_err_toast = None;
+        }
+    }
+
+    fn handle_shortcuts_and_gamepad(
+        &mut self,
+        ctx: &egui::Context,
+        filtered_indices: &[usize],
+        focused: bool,
+    ) {
+        let modal_open = self.palette_open
+            || self.add_game_draft.open
+            || self.add_col_draft.open
+            || self.info_open_id.is_some()
+            || self.cleanup_state.open
+            || self.update_modal_open;
+        let typing = ctx.egui_wants_keyboard_input();
+        let (f11, ctrl_k, ctrl_f, ctrl_r, ctrl_comma, esc, left, right, enter, fav_key, tab_key) =
+            ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::F11),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::K),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::F),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::R),
+                    i.modifiers.ctrl && i.key_pressed(egui::Key::Comma),
+                    i.key_pressed(egui::Key::Escape),
+                    !typing && i.key_pressed(egui::Key::ArrowLeft),
+                    !typing && i.key_pressed(egui::Key::ArrowRight),
+                    !typing && i.key_pressed(egui::Key::Enter),
+                    !typing && i.key_pressed(egui::Key::F),
+                    !typing && i.key_pressed(egui::Key::Tab),
+                )
+            });
+
+        if f11 {
+            self.immersive_mode = !self.immersive_mode;
+            self.quick_menu_open = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.immersive_mode));
+            if self.immersive_mode {
+                self.profile.total_immersive_entries =
+                    self.profile.total_immersive_entries.saturating_add(1);
+                self.mark_profile_dirty();
+                self.check_progression();
+            }
+            self.audio.play(UiSound::Tab, &self.config.audio);
+        }
+        if ctrl_k {
+            self.palette_open = !self.palette_open;
+            if self.palette_open {
+                self.palette_just_opened = true;
+                self.palette_selected_idx = 0;
+                self.palette_query.clear();
+                self.profile.total_palette_uses = self.profile.total_palette_uses.saturating_add(1);
+                self.mark_profile_dirty();
+                self.audio.play(UiSound::ModalOpen, &self.config.audio);
+            } else {
+                self.audio.play(UiSound::ModalClose, &self.config.audio);
+            }
+        }
+        if ctrl_f && !self.immersive_mode {
+            self.page = ActivePage::Library;
+            self.search_focus_req = true;
+        }
+        if ctrl_r {
+            self.start_scan();
+        }
+        if ctrl_comma {
+            self.immersive_mode = false;
+            self.quick_menu_open = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.page = ActivePage::Settings;
+            self.audio.play(UiSound::Tab, &self.config.audio);
+        }
+
+        if self.immersive_mode && !modal_open {
+            if left && !filtered_indices.is_empty() {
+                self.immersive_focus = self.immersive_focus.saturating_sub(1);
+                self.audio.play(UiSound::Hover, &self.config.audio);
+            }
+            if right && !filtered_indices.is_empty() {
+                self.immersive_focus = (self.immersive_focus + 1).min(filtered_indices.len() - 1);
+                self.audio.play(UiSound::Hover, &self.config.audio);
+            }
+            if enter
+                && !self.quick_menu_open
+                && let Some(&gi) = filtered_indices.get(self.immersive_focus)
+            {
+                let id = self.library.games[gi].id.clone();
+                self.launch_by_id(&id, ctx);
+            }
+            if fav_key && let Some(&gi) = filtered_indices.get(self.immersive_focus) {
+                let id = self.library.games[gi].id.clone();
+                self.toggle_fav_by_id(&id);
+            }
+            if tab_key {
+                self.quick_menu_open = !self.quick_menu_open;
+                self.audio.play(UiSound::Tab, &self.config.audio);
+            }
+            if esc {
+                if self.quick_menu_open {
+                    self.quick_menu_open = false;
+                } else {
+                    self.immersive_mode = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+                self.audio.play(UiSound::Back, &self.config.audio);
+            }
+        } else if esc && !typing && !modal_open && self.detail_open_id.is_some() {
+            self.detail_open_id = None;
+            self.audio.play(UiSound::Back, &self.config.audio);
+        }
+
+        let nav_events = self.gamepad.poll(self.config.gamepad_enabled, focused);
+        for ev in nav_events {
+            match ev {
+                NavEvent::ToggleImmersive => {
+                    self.immersive_mode = !self.immersive_mode;
+                    self.quick_menu_open = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.immersive_mode));
+                    self.audio.play(UiSound::Tab, &self.config.audio);
+                }
+                NavEvent::Left if !modal_open && !self.quick_menu_open => {
+                    if !filtered_indices.is_empty() {
+                        self.immersive_focus = self.immersive_focus.saturating_sub(1);
+                        if !self.immersive_mode {
+                            let id = self.library.games[filtered_indices[self.immersive_focus]]
+                                .id
+                                .clone();
+                            self.selected_game_id = Some(id);
+                        }
+                        self.audio.play(UiSound::Hover, &self.config.audio);
+                    }
+                }
+                NavEvent::Right if !modal_open && !self.quick_menu_open => {
+                    if !filtered_indices.is_empty() {
+                        self.immersive_focus =
+                            (self.immersive_focus + 1).min(filtered_indices.len() - 1);
+                        if !self.immersive_mode {
+                            let id = self.library.games[filtered_indices[self.immersive_focus]]
+                                .id
+                                .clone();
+                            self.selected_game_id = Some(id);
+                        }
+                        self.audio.play(UiSound::Hover, &self.config.audio);
+                    }
+                }
+                NavEvent::Confirm if !modal_open && !self.quick_menu_open => {
+                    if self.immersive_mode {
+                        if let Some(&gi) = filtered_indices.get(self.immersive_focus) {
+                            let id = self.library.games[gi].id.clone();
+                            self.launch_by_id(&id, ctx);
+                        }
+                    } else if let Some(sid) = self.selected_game_id.clone() {
+                        self.launch_by_id(&sid, ctx);
+                    }
+                }
+                NavEvent::Back => {
+                    if self.info_open_id.is_some() {
+                        self.info_open_id = None;
+                    } else if self.palette_open {
+                        self.palette_open = false;
+                    } else if self.quick_menu_open {
+                        self.quick_menu_open = false;
+                    } else if self.detail_open_id.is_some() {
+                        self.detail_open_id = None;
+                    } else if self.immersive_mode {
+                        self.immersive_mode = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                    }
+                    self.audio.play(UiSound::Back, &self.config.audio);
+                }
+                NavEvent::Favorite if !modal_open && !self.quick_menu_open => {
+                    let target = if self.immersive_mode {
+                        filtered_indices
+                            .get(self.immersive_focus)
+                            .map(|&gi| self.library.games[gi].id.clone())
+                    } else {
+                        self.selected_game_id.clone()
+                    };
+                    if let Some(id) = target {
+                        self.toggle_fav_by_id(&id);
+                    }
+                }
+                NavEvent::QuickMenu => {
+                    if self.immersive_mode {
+                        self.quick_menu_open = !self.quick_menu_open;
+                    } else {
+                        self.palette_open = !self.palette_open;
+                        if self.palette_open {
+                            self.palette_just_opened = true;
+                            self.palette_selected_idx = 0;
+                            self.palette_query.clear();
+                        }
+                    }
+                    self.audio.play(UiSound::Tab, &self.config.audio);
+                }
+                NavEvent::Search => {
+                    self.palette_open = true;
+                    self.palette_just_opened = true;
+                    self.palette_selected_idx = 0;
+                    self.palette_query.clear();
+                    self.audio.play(UiSound::ModalOpen, &self.config.audio);
+                }
+                NavEvent::TabNext if !modal_open => self.cycle_tab(1),
+                NavEvent::TabPrev if !modal_open => self.cycle_tab(-1),
+                _ => {}
+            }
+        }
+    }
+
+    fn cycle_tab(&mut self, dir: i32) {
+        let tabs = [
+            LibraryViewTab::All,
+            LibraryViewTab::Favorites,
+            LibraryViewTab::Pinned,
+            LibraryViewTab::Recent,
+        ];
+        let cur = tabs.iter().position(|t| *t == self.active_tab).unwrap_or(0) as i32;
+        let next = (cur + dir).rem_euclid(tabs.len() as i32) as usize;
+        self.active_tab = tabs[next].clone();
+        self.immersive_focus = 0;
+        self.audio.play(UiSound::Tab, &self.config.audio);
+    }
+}
+
+#[cfg(windows)]
+fn set_windows_autostart(enable: bool) -> Result<(), String> {
+    use winreg::RegKey;
+    use winreg::enums::*;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu
+        .create_subkey(r"Software\Microsoft\Windows\CurrentVersion\Run")
+        .map_err(|e| format!("Registry error: {e}"))?;
+    if enable {
+        let exe = std::env::current_exe().map_err(|e| format!("Failed locating exe: {e}"))?;
+        let val = format!("\"{}\"", exe.display());
+        key.set_value("OLauncher", &val)
+            .map_err(|e| format!("Failed setting Run key: {e}"))?;
+    } else {
+        let _ = key.delete_value("OLauncher");
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn set_windows_autostart(_enable: bool) -> Result<(), String> {
+    Err("Autostart is only supported on Windows.".to_string())
+}
+
+impl eframe::App for OLauncherApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
+        self.last_frame = now;
+        let time = self.start_time.elapsed().as_secs_f32();
+
+        let (focused, screen, pointer_pos, had_pointer_move, close_req) = ctx.input(|i| {
+            (
+                i.focused,
+                i.content_rect(),
+                i.pointer.hover_pos(),
+                i.pointer.delta().length_sq() > 0.25,
+                i.viewport().close_requested(),
+            )
+        });
+
+        // Close-to-tray interception (enters True Sleep Mode to drop RAM footprint)
+        if close_req && self.config.close_to_tray && !self.allow_real_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.hidden_to_tray = true;
+            if self.config.sleep_mode_when_hidden {
+                self.art.clear_memory_cache();
+                trim_working_set();
+                self.sleeping_low_ram = true;
+            }
+        }
+
+        self.poll_tray_and_sleep(ctx, focused);
+
+        // When hidden in System Tray Sleep Mode, skip UI rendering and wake every 1.5s
+        if self.hidden_to_tray {
+            ctx.request_repaint_after(Duration::from_millis(1500));
+            return;
+        }
+
+        if !self.immersive_mode && screen.width() >= 800.0 && screen.height() >= 500.0 {
+            self.last_window_size = screen.size();
+        }
+
+        self.poll_background(ctx);
+        if self.font_dirty {
+            install_fonts_with_selection(ctx, &self.config.font_id);
+            self.font_dirty = false;
+            self.theme_dirty = true;
+        }
+        if self.theme_dirty {
+            apply_theme_to_ctx(ctx, &self.config.theme);
+            self.theme_dirty = false;
+        }
+
+        self.refresh_caches();
+        let filtered_buf = std::mem::take(&mut self.cached_filtered);
+        self.handle_shortcuts_and_gamepad(ctx, &filtered_buf, focused);
+        self.cached_filtered = filtered_buf;
+        self.refresh_caches();
+
+        // Background shader + particles layer
+        let pointer_norm = pointer_pos
+            .map(|p| {
+                [
+                    (p.x / screen.width().max(1.0)).clamp(0.0, 1.0),
+                    (p.y / screen.height().max(1.0)).clamp(0.0, 1.0),
+                ]
+            })
+            .unwrap_or([0.5, 0.5]);
+
+        let bg_painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::unique("olauncher_bg_shader"),
+        ));
+        let cur_hero = [
+            self.hero_tint_current[0].round().clamp(0.0, 255.0) as u8,
+            self.hero_tint_current[1].round().clamp(0.0, 255.0) as u8,
+            self.hero_tint_current[2].round().clamp(0.0, 255.0) as u8,
+        ];
+        paint_backdrop(
+            &bg_painter,
+            BackdropParams {
+                rect: screen,
+                time,
+                theme: &self.config.theme,
+                effects: &self.config.effects,
+                hero_tint: cur_hero,
+                hero_blend: self.hero_tint_blend,
+                pointer_norm,
+                shader_ready: self.shader_ready,
+            },
+        );
+        self.particles.update_and_paint(
+            &bg_painter,
+            screen,
+            dt,
+            time,
+            &self.config.theme,
+            &self.config.effects,
+        );
+
+        let mut target_hero_tint: Option<[u8; 3]> = None;
+        let cur_lvl = level_from_xp(self.profile.xp).level;
+
+        if self.immersive_mode {
+            let (act, tint) = render_immersive_view(
+                ui,
+                &mut self.config,
+                &self.library.games,
+                &self.cached_filtered,
+                &mut self.immersive_focus,
+                &mut self.immersive_scroll,
+                &mut self.active_tab,
+                &mut self.quick_menu_open,
+                &self.running_ids,
+                self.gamepad.connected_name(),
+                dt,
+                &mut self.art,
+            );
+            target_hero_tint = tint;
+            if act.dirty_config {
+                self.config_dirty = true;
+                self.theme_dirty = true;
+            }
+            if let Some(id) = act.launch_game {
+                self.launch_by_id(&id, ctx);
+            }
+            if let Some(id) = act.toggle_fav {
+                self.toggle_fav_by_id(&id);
+            }
+            if let Some(id) = act.open_info {
+                self.open_game_info(&id, false);
+            }
+            if let Some(id) = act.open_detail {
+                self.selected_game_id = Some(id.clone());
+                self.detail_open_id = Some(id);
+            }
+            if act.start_scan {
+                self.start_scan();
+            }
+            if act.open_profile {
+                self.page = ActivePage::Profile;
+            }
+            if act.open_settings {
+                self.page = ActivePage::Settings;
+            }
+            if act.exit_immersive {
+                self.immersive_mode = false;
+                self.quick_menu_open = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                self.audio.play(UiSound::Back, &self.config.audio);
+            }
+            if act.quit_app {
+                self.flush_saves();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else {
+            let theme = self.config.theme.clone();
+            egui::Panel::top("top_chrome")
+                .exact_size(50.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(rgba(theme.surface, 0.72))
+                        .stroke(Stroke::new(
+                            1.0,
+                            rgba(theme.border, theme.border_opacity * 0.45),
+                        ))
+                        .inner_margin(egui::Margin::symmetric(18, 0)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                        ui.painter().circle_stroke(
+                            dot_r.center(),
+                            6.5,
+                            Stroke::new(2.0, rgb(theme.accent)),
+                        );
+                        ui.painter().circle_filled(
+                            dot_r.center(),
+                            2.2,
+                            rgb(theme.accent_secondary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("OLauncher")
+                                .font(semi_font(16.0))
+                                .color(rgb(theme.text)),
+                        );
+                        ui.add_space(16.0);
+                        if pill_button(
+                            ui,
+                            "Library",
+                            self.page == ActivePage::Library,
+                            &theme,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.page = ActivePage::Library;
+                            self.audio.play(UiSound::Tab, &self.config.audio);
+                        }
+                        if pill_button(
+                            ui,
+                            "Drive Radar",
+                            self.page == ActivePage::DriveRadar,
+                            &theme,
+                            Some([246, 198, 86]),
+                        )
+                        .clicked()
+                        {
+                            self.page = ActivePage::DriveRadar;
+                            self.drives = enumerate_drives();
+                            self.audio.play(UiSound::Tab, &self.config.audio);
+                        }
+                        if pill_button(
+                            ui,
+                            &format!("Profile · Lv.{cur_lvl}"),
+                            self.page == ActivePage::Profile,
+                            &theme,
+                            Some(theme.accent_secondary),
+                        )
+                        .clicked()
+                        {
+                            self.page = ActivePage::Profile;
+                            self.audio.play(UiSound::Tab, &self.config.audio);
+                        }
+                        if pill_button(
+                            ui,
+                            "Customize",
+                            self.page == ActivePage::Settings,
+                            &theme,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.page = ActivePage::Settings;
+                            self.saved_themes = self.storage.list_custom_themes();
+                            self.cached_art_bytes = self.storage.art_cache_size_bytes();
+                            self.audio.play(UiSound::Tab, &self.config.audio);
+                        }
+                        if pill_button(ui, "Roulette", self.roulette.open, &theme, None).clicked() {
+                            self.roulette.open = true;
+                            self.audio.play(UiSound::ModalOpen, &self.config.audio);
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                IconKind::Expand,
+                                "Enter Immersive Big Picture Mode (F11)",
+                                30.0,
+                                false,
+                                &theme,
+                            )
+                            .clicked()
+                            {
+                                self.immersive_mode = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                                self.profile.total_immersive_entries =
+                                    self.profile.total_immersive_entries.saturating_add(1);
+                                self.profile_dirty = true;
+                                self.check_progression();
+                                self.audio.play(UiSound::Tab, &self.config.audio);
+                            }
+                            if icon_button(
+                                ui,
+                                IconKind::Volume(self.config.audio.enabled),
+                                if self.config.audio.enabled {
+                                    "Mute UI Audio"
+                                } else {
+                                    "Unmute UI Audio"
+                                },
+                                30.0,
+                                false,
+                                &theme,
+                            )
+                            .clicked()
+                            {
+                                self.config.audio.enabled = !self.config.audio.enabled;
+                                self.config_dirty = true;
+                            }
+                            if icon_button(
+                                ui,
+                                IconKind::Search,
+                                "Command Palette (Ctrl+K)",
+                                30.0,
+                                false,
+                                &theme,
+                            )
+                            .clicked()
+                            {
+                                self.palette_open = true;
+                                self.palette_just_opened = true;
+                                self.palette_selected_idx = 0;
+                                self.palette_query.clear();
+                                self.profile.total_palette_uses =
+                                    self.profile.total_palette_uses.saturating_add(1);
+                                self.profile_dirty = true;
+                                self.audio.play(UiSound::ModalOpen, &self.config.audio);
+                            }
+                            if let Some(gp) = self.gamepad.connected_name() {
+                                let (r, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
+                                paint_icon(
+                                    ui.painter(),
+                                    r.center(),
+                                    15.0,
+                                    IconKind::Gamepad,
+                                    rgb(theme.accent),
+                                );
+                                resp.on_hover_text(format!("Gamepad connected: {gp}"));
+                            }
+                        });
+                    });
+                });
+
+            if self.config.show_status_bar {
+                egui::Panel::bottom("status_bar")
+                    .exact_size(26.0)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(rgba(theme.surface, 0.72))
+                            .stroke(Stroke::new(
+                                0.8,
+                                rgba(theme.border, theme.border_opacity * 0.35),
+                            ))
+                            .inner_margin(egui::Margin::symmetric(16, 0)),
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal_centered(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} games  ·  {} drives  ·  RAM {:.1} MB  ·  {} textures",
+                                    self.library.games.len(),
+                                    self.drives.len(),
+                                    self.cached_ram_mb,
+                                    self.art.loaded_count(),
+                                ))
+                                .font(mono_font(10.0))
+                                .color(rgb(theme.text_muted)),
+                            );
+                            if let Some(ref bp) = self.backfill_progress {
+                                ui.add_space(12.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Art backfill {}/{} ({})",
+                                        bp.done, bp.total, bp.updated
+                                    ))
+                                    .font(mono_font(10.0))
+                                    .color(rgb(theme.accent)),
+                                )
+                                .on_hover_text(format!("Checking: {}", bp.current_title));
+                            }
+                            if let Some(active) = self.running_procs.first() {
+                                ui.add_space(14.0);
+                                ui.label(
+                                    RichText::new(format!("RUNNING: {}", active.info.title))
+                                        .font(mono_font(10.0))
+                                        .color(rgb([106, 250, 174])),
+                                );
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{}  ·  {}",
+                                            self.config.gpu_backend.label(),
+                                            theme.preset_name
+                                        ))
+                                        .font(mono_font(10.0))
+                                        .color(rgba(theme.text_muted, 0.8)),
+                                    );
+                                },
+                            );
+                        });
+                    });
+            }
+
+            match self.page {
+                ActivePage::Library => {
+                    let mut actions = LibraryActions::default();
+                    let show_sidebar_now = self.config.show_sidebar
+                        && !(screen.width() < 1040.0 && self.detail_open_id.is_some());
+                    if show_sidebar_now {
+                        egui::Panel::left("library_sidebar")
+                            .default_size(214.0)
+                            .min_size(176.0)
+                            .max_size(280.0)
+                            .frame(
+                                egui::Frame::new()
+                                    .fill(rgba(theme.surface, 0.56))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        rgba(theme.border, theme.border_opacity * 0.35),
+                                    ))
+                                    .inner_margin(egui::Margin::symmetric(10, 10)),
+                            )
+                            .show(ui, |ui| {
+                                let prev_tab = self.active_tab.clone();
+                                render_sidebar(
+                                    ui,
+                                    &self.config,
+                                    &self.cached_stats,
+                                    &self.drives,
+                                    &mut self.active_tab,
+                                    &mut actions,
+                                );
+                                if self.active_tab != prev_tab {
+                                    self.audio.play(UiSound::Tab, &self.config.audio);
+                                }
+                            });
+                    }
+
+                    if let Some(open_id) = self.detail_open_id.clone() {
+                        self.sync_detail_draft(&open_id);
+                        if let Some(pos) = self.library.games.iter().position(|g| g.id == open_id) {
+                            let mut close_it = false;
+                            let mut do_launch = false;
+                            let mut do_folder = false;
+                            let mut do_shortcut = false;
+                            let mut do_info = false;
+                            let mut do_cleanup = false;
+                            let mut do_fetch = false;
+                            let mut do_pick_cover = false;
+                            let mut do_pick_hero = false;
+                            let mut do_remove = false;
+                            let is_running = self.running_ids.contains(&open_id);
+                            let has_key = !self.config.steamgriddb_api_key.trim().is_empty();
+
+                            egui::Panel::right("detail_drawer")
+                                .exact_size((screen.width() * 0.32).clamp(280.0, 342.0))
+                                .frame(
+                                    egui::Frame::new()
+                                        .fill(rgba(theme.surface, 0.90))
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            rgba(theme.border, theme.border_opacity * 0.6),
+                                        ))
+                                        .inner_margin(egui::Margin::same(16)),
+                                )
+                                .show(ui, |ui| {
+                                    if self.detail_cached_id.as_deref() != Some(&open_id) {
+                                        self.detail_auto_variants =
+                                            detect_auto_variants(&self.library.games[pos]);
+                                        self.detail_captures =
+                                            find_game_captures(&self.library.games[pos]);
+                                        self.detail_cached_id = Some(open_id.clone());
+                                    }
+                                    let game = &mut self.library.games[pos];
+                                    let da = render_detail_drawer(
+                                        ui,
+                                        game,
+                                        &self.config.collections,
+                                        is_running,
+                                        has_key,
+                                        &self.detail_auto_variants,
+                                        &self.detail_captures,
+                                        &mut self.detail_tags_draft,
+                                        &mut self.detail_confirm_delete,
+                                        &mut self.art,
+                                        &theme,
+                                    );
+                                    close_it = da.close;
+                                    do_launch = da.launch;
+                                    do_folder = da.open_folder;
+                                    do_shortcut = da.create_shortcut;
+                                    do_info = da.open_info;
+                                    do_cleanup = da.open_cleanup;
+                                    do_fetch = da.fetch_sgdb;
+                                    do_pick_cover = da.pick_cover;
+                                    do_pick_hero = da.pick_hero;
+                                    do_remove = da.remove_entry;
+                                    if let Some(v) = da.launch_variant {
+                                        // Store temporarily in local via direct launch below
+                                        self.launch_variant_for(&open_id, &v, ctx);
+                                    }
+                                    if da.add_variant_exe
+                                        && let Some(p) = rfd::FileDialog::new()
+                                            .add_filter("Executable", &["exe", "bat", "cmd"])
+                                            .pick_file()
+                                    {
+                                        let name = p
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or("Custom")
+                                            .to_string();
+                                        let cwd = p
+                                            .parent()
+                                            .map(|d| d.to_string_lossy().to_string())
+                                            .unwrap_or_default();
+                                        let g = &mut self.library.games[pos];
+                                        g.launch_variants.push(LaunchVariant {
+                                            name,
+                                            exe_path: p.to_string_lossy().to_string(),
+                                            args: String::new(),
+                                            cwd,
+                                        });
+                                        g.active_variant = Some(g.launch_variants.len() - 1);
+                                        self.mark_library_dirty();
+                                    }
+                                    if let Some(cap) = da.open_capture {
+                                        let _ = open::that(cap);
+                                    }
+                                    if da.dirty_library {
+                                        self.mark_library_dirty();
+                                    }
+                                });
+
+                            if do_launch {
+                                self.launch_by_id(&open_id, ctx);
+                            }
+                            if do_info {
+                                self.open_game_info(&open_id, false);
+                            }
+                            if do_cleanup {
+                                self.open_cleanup_for(&open_id);
+                            }
+                            if do_folder
+                                && let Err(e) = open_install_folder(&self.library.games[pos])
+                            {
+                                self.audio.play(UiSound::Error, &self.config.audio);
+                                self.toast_err(e);
+                            }
+                            if do_shortcut {
+                                let game_clone = self.library.games[pos].clone();
+                                let tx = self.shortcut_tx.clone();
+                                self.toast(format!(
+                                    "Creating shortcut for {}...",
+                                    game_clone.title
+                                ));
+                                thread::spawn(move || {
+                                    let _ = tx.send(create_desktop_shortcut(&game_clone));
+                                });
+                            }
+                            if do_fetch {
+                                self.request_fetch_sgdb(&open_id);
+                            }
+                            if do_pick_cover
+                                && let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                                    .pick_file()
+                            {
+                                self.library.games[pos].cover_path =
+                                    Some(p.to_string_lossy().to_string());
+                                self.art.invalidate_game(&open_id);
+                                self.mark_library_dirty();
+                            }
+                            if do_pick_hero
+                                && let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                                    .pick_file()
+                            {
+                                self.library.games[pos].hero_path =
+                                    Some(p.to_string_lossy().to_string());
+                                self.art.invalidate_game(&open_id);
+                                self.mark_library_dirty();
+                            }
+                            if do_remove {
+                                self.library.games.remove(pos);
+                                self.detail_open_id = None;
+                                self.detail_tags_game_id = None;
+                                self.selected_game_id = None;
+                                self.mark_library_dirty();
+                                self.audio.play(UiSound::Cleanup, &self.config.audio);
+                                self.toast("Removed custom entry.");
+                            } else if close_it {
+                                self.detail_open_id = None;
+                                self.detail_tags_game_id = None;
+                                self.audio.play(UiSound::Back, &self.config.audio);
+                            }
+                        }
+                    }
+
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 12)))
+                        .show(ui, |ui| {
+                            let prev_sort = self.config.sort_mode;
+                            let prev_density = self.config.density;
+                            render_library_main(
+                                ui,
+                                &mut self.config,
+                                &self.cached_filtered,
+                                &self.library.games,
+                                self.selected_game_id.as_deref(),
+                                &self.running_ids,
+                                &mut self.search_query,
+                                &mut self.search_focus_req,
+                                &mut self.quick_filter,
+                                self.scan_done_rx.is_some(),
+                                self.backfill_job.is_some(),
+                                &mut self.art,
+                                &mut actions,
+                            );
+                            if self.config.sort_mode != prev_sort
+                                || self.config.density != prev_density
+                            {
+                                self.config_dirty = true;
+                                self.audio.play(UiSound::Filter, &self.config.audio);
+                            }
+                        });
+
+                    if actions.sound_filter {
+                        self.audio.play(UiSound::Filter, &self.config.audio);
+                    }
+                    if actions.hovered_game_id != self.last_hovered_id {
+                        if actions.hovered_game_id.is_some() {
+                            self.audio.play(UiSound::Hover, &self.config.audio);
+                        }
+                        self.last_hovered_id = actions.hovered_game_id.clone();
+                    }
+                    if let Some(hid) = actions
+                        .hovered_game_id
+                        .as_ref()
+                        .or(self.selected_game_id.as_ref())
+                        && let Some(g) = self.library.games.iter().find(|g| g.id == *hid)
+                    {
+                        target_hero_tint = Some(mix_rgb(theme.accent, g.source.badge_rgb(), 0.5));
+                    }
+
+                    if let Some(id) = actions.select_game {
+                        self.selected_game_id = Some(id);
+                        self.audio.play(UiSound::Select, &self.config.audio);
+                    }
+                    if let Some(id) = actions.open_detail {
+                        self.detail_open_id = Some(id);
+                    }
+                    if let Some(id) = actions.open_info {
+                        self.open_game_info(&id, false);
+                    }
+                    if let Some(id) = actions.open_cleanup {
+                        self.open_cleanup_for(&id);
+                    }
+                    if let Some(id) = actions.fetch_sgdb {
+                        self.request_fetch_sgdb(&id);
+                    }
+                    if let Some(id) = actions.launch_game {
+                        self.launch_by_id(&id, ctx);
+                    }
+                    if let Some(id) = actions.toggle_fav {
+                        self.toggle_fav_by_id(&id);
+                    }
+                    if let Some(id) = actions.toggle_pin
+                        && let Some(g) = self.library.games.iter_mut().find(|g| g.id == id)
+                    {
+                        g.pinned = !g.pinned;
+                        self.mark_library_dirty();
+                        self.audio.play(UiSound::Toggle, &self.config.audio);
+                        self.check_progression();
+                    }
+                    if let Some(id) = actions.toggle_hide {
+                        let mut toast_msg = None;
+                        if let Some(g) = self.library.games.iter_mut().find(|g| g.id == id) {
+                            g.hidden = !g.hidden;
+                            toast_msg = Some(if g.hidden {
+                                "Hidden from library."
+                            } else {
+                                "Restored to library."
+                            });
+                            self.mark_library_dirty();
+                        }
+                        if let Some(msg) = toast_msg {
+                            self.audio.play(UiSound::Toggle, &self.config.audio);
+                            self.toast(msg);
+                        }
+                    }
+                    if let Some(id) = actions.open_folder
+                        && let Some(g) = self.library.games.iter().find(|g| g.id == id)
+                        && let Err(e) = open_install_folder(g)
+                    {
+                        self.audio.play(UiSound::Error, &self.config.audio);
+                        self.toast_err(e);
+                    }
+                    if let Some(cid) = actions.delete_collection {
+                        self.config.collections.retain(|c| c.id != cid);
+                        for g in &mut self.library.games {
+                            g.collections.retain(|c| c != &cid);
+                        }
+                        if self.active_tab == LibraryViewTab::Collection(cid) {
+                            self.active_tab = LibraryViewTab::All;
+                        }
+                        self.config_dirty = true;
+                        self.mark_library_dirty();
+                        self.toast("Deleted collection.");
+                    }
+                    if actions.start_scan {
+                        self.start_scan();
+                    }
+                    if actions.start_backfill {
+                        self.start_backfill_manual();
+                    }
+                    if actions.open_add_game {
+                        self.add_game_draft.open = true;
+                        self.audio.play(UiSound::ModalOpen, &self.config.audio);
+                    }
+                    if actions.open_add_collection {
+                        self.add_col_draft.open = true;
+                        self.audio.play(UiSound::ModalOpen, &self.config.audio);
+                    }
+                }
+
+                ActivePage::DriveRadar => {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 18)))
+                        .show(ui, |ui| {
+                            let radar = build_drive_radar(&self.drives, &self.library.games);
+                            let dact = render_drive_radar_view(
+                                ui,
+                                &radar,
+                                &self.drives,
+                                &self.library.games,
+                                &mut self.relocate_targets,
+                                self.relocate_progress.as_ref(),
+                                &theme,
+                            );
+                            match dact {
+                                DriveRadarAction::None => {}
+                                DriveRadarAction::OpenCleanup(id) => self.open_cleanup_for(&id),
+                                DriveRadarAction::InspectGame(id) => {
+                                    self.open_game_info(&id, false)
+                                }
+                                DriveRadarAction::RelocateGame {
+                                    game_id,
+                                    target_drive,
+                                } => {
+                                    if let (Some(g), Some(d)) = (
+                                        self.library
+                                            .games
+                                            .iter()
+                                            .find(|g| g.id == game_id)
+                                            .cloned(),
+                                        self.drives
+                                            .iter()
+                                            .find(|d| d.letter.eq_ignore_ascii_case(&target_drive))
+                                            .cloned(),
+                                    ) {
+                                        match start_relocate_job(g.clone(), d) {
+                                            Ok(rx) => {
+                                                self.relocate_rx = Some(rx);
+                                                self.toast(format!(
+                                                    "Relocating {} to {target_drive}...",
+                                                    g.title
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                self.audio.play(UiSound::Error, &self.config.audio);
+                                                self.toast_err(e);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                }
+
+                ActivePage::Profile => {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 18)))
+                        .show(ui, |ui| {
+                            let pact = render_profile_view(
+                                ui,
+                                &mut self.profile_tab,
+                                &mut self.profile,
+                                &self.cached_snapshot,
+                                &self.config,
+                                self.ach_sync_rx.is_some(),
+                                &mut self.ach_search,
+                                &mut self.ach_status,
+                                &mut self.ach_cat,
+                            );
+                            if pact.dirty_profile {
+                                self.mark_profile_dirty();
+                            }
+                            if pact.sound_toggle {
+                                self.audio.play(UiSound::Toggle, &self.config.audio);
+                            }
+                            if pact.sound_filter {
+                                self.audio.play(UiSound::Filter, &self.config.audio);
+                            }
+                            if pact.sync_achievements {
+                                self.start_achievement_sync(false);
+                            }
+                            if pact.export_card {
+                                self.export_profile_card();
+                            }
+                            if pact.open_settings_tab {
+                                self.page = ActivePage::Settings;
+                                self.settings_tab = SettingsTab::Scanner;
+                                self.audio.play(UiSound::Tab, &self.config.audio);
+                            }
+                            if pact.back_to_library {
+                                self.page = ActivePage::Library;
+                                self.audio.play(UiSound::Back, &self.config.audio);
+                            }
+                        });
+                }
+
+                ActivePage::Settings => {
+                    let best_streak = self.profile.best_streak;
+                    let ach_cnt = self.profile.unlocked_achievements.len();
+                    let missing_art_cnt = self.cached_stats.missing_art_count;
+                    let offline_cnt = self.cached_stats.offline_count;
+                    let update_status = self.update_status_line();
+                    let update_installed = crate::updater::is_installed_layout();
+                    let update_ui = UpdateUiState {
+                        version: env!("CARGO_PKG_VERSION"),
+                        status: &update_status,
+                        installed: update_installed,
+                        busy: self.update_busy(),
+                        can_install: update_installed
+                            && matches!(self.update_phase, UpdatePhase::Ready { .. }),
+                        can_download: matches!(self.update_phase, UpdatePhase::Available(_)),
+                    };
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 18)))
+                        .show(ui, |ui| {
+                            let sact = render_settings_view(
+                                ui,
+                                &mut self.settings_tab,
+                                &mut self.config,
+                                &self.library.games,
+                                &self.drives,
+                                &self.active_gpu_label,
+                                cur_lvl,
+                                best_streak,
+                                ach_cnt,
+                                missing_art_cnt,
+                                offline_cnt,
+                                self.art.loaded_count(),
+                                self.cached_ram_mb,
+                                self.cached_art_bytes,
+                                &self.saved_themes,
+                                &self.storage,
+                                &update_ui,
+                                &mut self.custom_theme_name,
+                                &mut self.reveal_api_key,
+                                &mut self.confirm_reset_profile,
+                                &mut self.new_scan_dir,
+                                &mut self.new_exclude_dir,
+                            );
+                            if sact.dirty_config {
+                                self.config_dirty = true;
+                            }
+                            if sact.dirty_library {
+                                self.library_version = self.library_version.wrapping_add(1);
+                            }
+                            if sact.theme_changed {
+                                self.theme_dirty = true;
+                            }
+                            if sact.font_changed {
+                                self.font_dirty = true;
+                            }
+                            if sact.refresh_themes {
+                                self.saved_themes = self.storage.list_custom_themes();
+                            }
+                            if sact.sound_toggle {
+                                self.audio.play(UiSound::Toggle, &self.config.audio);
+                            }
+                            if let Some(snd) = sact.test_sound {
+                                self.audio.play(snd, &self.config.audio);
+                            }
+                            if let Some(t) = sact.track_theme
+                                && push_unique_tracked(&mut self.profile.themes_tried, &t)
+                            {
+                                self.mark_profile_dirty();
+                                self.check_progression();
+                            }
+                            if let Some(f) = sact.track_font
+                                && push_unique_tracked(&mut self.profile.fonts_tried, &f)
+                            {
+                                self.mark_profile_dirty();
+                                self.check_progression();
+                            }
+                            if let Some(c) = sact.track_cursor
+                                && push_unique_tracked(&mut self.profile.cursors_tried, &c)
+                            {
+                                self.mark_profile_dirty();
+                                self.check_progression();
+                            }
+                            if let Some(s) = sact.track_shader
+                                && push_unique_tracked(&mut self.profile.shaders_tried, &s)
+                            {
+                                self.mark_profile_dirty();
+                                self.check_progression();
+                            }
+                            if let Some(p) = sact.track_particle
+                                && push_unique_tracked(&mut self.profile.particles_tried, &p)
+                            {
+                                self.mark_profile_dirty();
+                                self.check_progression();
+                            }
+                            if let Some(a) = sact.track_audio
+                                && push_unique_tracked(&mut self.profile.audio_profiles_tried, &a)
+                            {
+                                self.mark_profile_dirty();
+                                self.check_progression();
+                            }
+                            if let Some(enable) = sact.toggle_autostart {
+                                match set_windows_autostart(enable) {
+                                    Ok(()) => self.toast(if enable {
+                                        "Enabled start with Windows."
+                                    } else {
+                                        "Disabled start with Windows."
+                                    }),
+                                    Err(e) => {
+                                        self.config.start_with_windows = !enable;
+                                        self.audio.play(UiSound::Error, &self.config.audio);
+                                        self.toast_err(e);
+                                    }
+                                }
+                            }
+                            if sact.check_updates {
+                                self.start_update_check(true);
+                            }
+                            if sact.download_update
+                                && let UpdatePhase::Available(release) = self.update_phase.clone()
+                            {
+                                self.update_modal_open = true;
+                                self.start_update_download(release);
+                            }
+                            if sact.install_update {
+                                self.install_update_now(ctx);
+                            }
+                            if let Some(imported) = sact.imported_library {
+                                self.library = imported;
+                                self.mark_library_dirty();
+                                self.check_progression();
+                            }
+                            if sact.reset_profile {
+                                self.profile = ProfileState::default();
+                                self.mark_profile_dirty();
+                                self.toast("Profile progression reset.");
+                            }
+                            if sact.start_scan {
+                                self.start_scan();
+                            }
+                            if sact.start_backfill {
+                                self.start_backfill_manual();
+                            }
+                            if sact.sync_achievements {
+                                self.start_achievement_sync(false);
+                            }
+                            if sact.clear_art_cache {
+                                self.clear_art_cache_and_links();
+                            }
+                            if sact.open_config_dir
+                                && let Err(e) = open::that(&self.storage.root)
+                            {
+                                self.audio.play(UiSound::Error, &self.config.audio);
+                                self.toast_err(format!("Failed opening config folder: {e}"));
+                            }
+                            if let Some(msg) = sact.toast {
+                                self.toast(msg);
+                            }
+                            if sact.back_to_library {
+                                self.page = ActivePage::Library;
+                                self.audio.play(UiSound::Back, &self.config.audio);
+                            }
+                        });
+                }
+            }
+        }
+
+        // Dynamic Per-Game Adaptive Palette: derive glowing accent from open/hovered cover art
+        if self.config.adaptive_palette
+            && target_hero_tint.is_none()
+            && let Some(active_id) = self
+                .detail_open_id
+                .as_ref()
+                .or(self.last_hovered_id.as_ref())
+        {
+            target_hero_tint = self.art.get_adaptive_accent(active_id);
+        }
+
+        // Blend dynamic hero tint smoothly
+        let t_rgb = target_hero_tint.unwrap_or(self.config.theme.accent);
+        let t_blend = if target_hero_tint.is_some() { 1.0 } else { 0.0 };
+        let k = (dt * 3.5).min(1.0);
+        for c in 0..3 {
+            self.hero_tint_current[c] += (t_rgb[c] as f32 - self.hero_tint_current[c]) * k;
+        }
+        self.hero_tint_blend += (t_blend - self.hero_tint_blend) * k;
+
+        // Game Info (?) Modal
+        if let Some(ref info_id) = self.info_open_id.clone()
+            && let Some(game) = self
+                .library
+                .games
+                .iter()
+                .find(|g| g.id == *info_id)
+                .cloned()
+        {
+            let ext_ach = self
+                .profile
+                .external_achievements
+                .iter()
+                .find(|e| e.game_id == *info_id);
+            let loading = self.info_loading_ids.contains(info_id);
+            let ma = render_game_info_modal(
+                ctx,
+                &game,
+                self.info_cache.get(info_id),
+                loading,
+                &self.hw_profile,
+                &self.drives,
+                ext_ach,
+                &self.config.theme,
+            );
+            if ma.refresh {
+                self.open_game_info(info_id, true);
+            }
+            if ma.close {
+                self.info_open_id = None;
+                self.audio.play(UiSound::ModalClose, &self.config.audio);
+            }
+        }
+
+        // Revo-style Cleanup Modal
+        if self.cleanup_state.open {
+            let ca = render_cleanup_modal(ctx, &mut self.cleanup_state, &self.config.theme);
+            if ca.rescan {
+                let gid = self.cleanup_state.game_id.clone();
+                self.open_cleanup_for(&gid);
+            }
+            if ca.run_official_uninstaller
+                && let Some(ref scan) = self.cleanup_state.scan_result
+                && let Some(ref u) = scan.uninstaller
+            {
+                if let Err(e) = run_official_uninstaller(u) {
+                    self.audio.play(UiSound::Error, &self.config.audio);
+                    self.toast_err(e);
+                } else {
+                    self.toast(format!(
+                        "Launched official uninstaller for {}",
+                        scan.game_title
+                    ));
+                }
+            }
+            if ca.execute_cleanup
+                && let Some(ref scan) = self.cleanup_state.scan_result
+            {
+                let targets = scan.targets.clone();
+                let permanent = self.cleanup_state.permanent;
+                let root = self.storage.root.clone();
+                self.cleanup_state.executing = true;
+                let (tx, rx) = unbounded();
+                self.cleanup_exec_rx = Some(rx);
+                thread::spawn(move || {
+                    let res = execute_cleanup(&targets, permanent, &root);
+                    let _ = tx.send(res);
+                });
+            }
+            if ca.close {
+                self.cleanup_state.open = false;
+                self.audio.play(UiSound::ModalClose, &self.config.audio);
+            }
+        }
+
+        // Modals & overlays
+        if let Some(new_game) =
+            render_add_game_modal(ctx, &mut self.add_game_draft, &self.config.theme)
+        {
+            self.selected_game_id = Some(new_game.id.clone());
+            self.library.games.push(new_game);
+            self.mark_library_dirty();
+            self.audio.play(UiSound::Favorite, &self.config.audio);
+            self.check_progression();
+            self.toast("Added game to library.");
+        }
+        if let Some(new_col) =
+            render_add_collection_modal(ctx, &mut self.add_col_draft, &self.config.theme)
+        {
+            let name = new_col.name.clone();
+            self.config.collections.push(new_col);
+            self.config_dirty = true;
+            self.check_progression();
+            self.toast(format!("Created collection '{name}'."));
+        }
+        if self.palette_open {
+            match render_overlay_palette(
+                ctx,
+                &mut self.palette_query,
+                &mut self.palette_selected_idx,
+                &self.library.games,
+                &self.config.theme,
+            ) {
+                OverlayPaletteAction::None => {}
+                OverlayPaletteAction::Close => {
+                    self.palette_open = false;
+                }
+                OverlayPaletteAction::LaunchGame(id) => {
+                    self.palette_open = false;
+                    self.launch_by_id(&id, ctx);
+                }
+                OverlayPaletteAction::InspectGame(id) => {
+                    self.palette_open = false;
+                    self.open_game_info(&id, false);
+                }
+                OverlayPaletteAction::OpenRoulette => {
+                    self.palette_open = false;
+                    self.roulette.open = true;
+                }
+                OverlayPaletteAction::TriggerRescan => {
+                    self.palette_open = false;
+                    self.start_scan();
+                }
+                OverlayPaletteAction::TriggerBackfill => {
+                    self.palette_open = false;
+                    self.start_backfill_manual();
+                }
+                OverlayPaletteAction::TriggerSyncAchievements => {
+                    self.palette_open = false;
+                    self.start_achievement_sync(false);
+                }
+                OverlayPaletteAction::ExportProfileCard => {
+                    self.palette_open = false;
+                    self.export_profile_card();
+                }
+                OverlayPaletteAction::SwitchTab(tab) => {
+                    self.palette_open = false;
+                    match tab {
+                        PaletteTab::Immersive => {
+                            self.immersive_mode = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                        }
+                        PaletteTab::Library => {
+                            self.immersive_mode = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            self.page = ActivePage::Library;
+                        }
+                        PaletteTab::DriveRadar => {
+                            self.immersive_mode = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            self.drives = enumerate_drives();
+                            self.page = ActivePage::DriveRadar;
+                        }
+                        PaletteTab::Profile => {
+                            self.immersive_mode = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            self.page = ActivePage::Profile;
+                        }
+                        PaletteTab::Settings => {
+                            self.immersive_mode = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            self.page = ActivePage::Settings;
+                            self.saved_themes = self.storage.list_custom_themes();
+                            self.cached_art_bytes = self.storage.art_cache_size_bytes();
+                        }
+                    }
+                }
+                OverlayPaletteAction::ApplyTheme(name) => {
+                    self.palette_open = false;
+                    let ach_cnt = self.profile.unlocked_achievements.len();
+                    let req = crate::progression::theme_requirement(&name);
+                    if req.is_met(cur_lvl, self.profile.best_streak, ach_cnt) {
+                        if let Some((preset, sh, pt, snd)) = find_preset_by_name(&name) {
+                            apply_preset_bundle(
+                                &mut self.config.theme,
+                                &mut self.config.effects,
+                                &mut self.config.audio.profile,
+                                preset,
+                                sh,
+                                pt,
+                                snd,
+                            );
+                            self.config_dirty = true;
+                            self.theme_dirty = true;
+                            if push_unique_tracked(&mut self.profile.themes_tried, &name) {
+                                self.mark_profile_dirty();
+                                self.check_progression();
+                            }
+                            self.toast(format!("Applied theme: {name}"));
+                        }
+                    } else {
+                        self.toast_err(format!("Theme '{name}' unlocks at {}.", req.label()));
+                    }
+                }
+            }
+        }
+
+        if self.roulette.open {
+            match render_roulette_modal(
+                ctx,
+                &mut self.roulette,
+                &self.library.games,
+                &self.config.theme,
+            ) {
+                RouletteAction::None => {}
+                RouletteAction::Close => {}
+                RouletteAction::TickAudio => {
+                    self.audio.play(UiSound::Hover, &self.config.audio);
+                }
+                RouletteAction::Launch(id) => {
+                    self.roulette.open = false;
+                    self.launch_by_id(&id, ctx);
+                }
+                RouletteAction::Inspect(id) => {
+                    self.roulette.open = false;
+                    self.open_game_info(&id, false);
+                }
+            }
+        }
+
+        if let Some(ref prog) = self.scan_progress {
+            render_scan_progress_pill(ctx, prog, &self.config.theme);
+        }
+
+        if self.update_modal_open {
+            let theme = self.config.theme.clone();
+            let installed = crate::updater::is_installed_layout();
+            let action = render_update_modal(
+                ctx,
+                &self.update_phase,
+                installed,
+                &theme,
+                &mut self.update_modal_open,
+            );
+            match action {
+                UpdateModalAction::None => {}
+                UpdateModalAction::Download => {
+                    if let UpdatePhase::Available(release) = self.update_phase.clone() {
+                        self.start_update_download(release);
+                    }
+                }
+                UpdateModalAction::Install => self.install_update_now(ctx),
+                UpdateModalAction::OpenFolder => {
+                    let folder = crate::updater::updates_dir();
+                    match open::that(&folder) {
+                        Ok(()) => {
+                            self.update_modal_open = false;
+                            self.toast(format!("Update saved to {}", folder.display()));
+                        }
+                        Err(e) => {
+                            self.audio.play(UiSound::Error, &self.config.audio);
+                            self.toast_err(format!("Failed opening updates folder: {e}"));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Toast notifications stack
+        if !self.toasts.is_empty() {
+            let theme = &self.config.theme;
+            let mut dismiss_idx = None;
+            egui::Area::new(egui::Id::unique("olauncher_toasts"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -36.0))
+                .show(ctx, |ui| {
+                    for (i, toast) in self.toasts.iter().enumerate().rev().take(3) {
+                        let border_col = if toast.is_error {
+                            rgb([246, 108, 108])
+                        } else {
+                            rgba(theme.accent, 0.55)
+                        };
+                        let resp = egui::Frame::new()
+                            .fill(rgba(theme.surface_elevated, 0.94))
+                            .stroke(Stroke::new(1.0, border_col))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(14, 8))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(&toast.text).font(body_font(12.0)).color(
+                                    if toast.is_error {
+                                        rgb([255, 168, 168])
+                                    } else {
+                                        rgb(theme.text)
+                                    },
+                                ));
+                            })
+                            .response;
+                        if resp.interact(egui::Sense::click()).clicked() {
+                            dismiss_idx = Some(i);
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+            if let Some(i) = dismiss_idx {
+                self.toasts.remove(i);
+            }
+        }
+
+        self.cursor
+            .update_and_paint(ctx, dt, time, &self.config.cursor, &self.config.theme);
+
+        // Adaptive low-footprint repaint pacing
+        let animating = self.scan_done_rx.is_some()
+            || self.backfill_job.is_some()
+            || self.cleanup_state.scanning
+            || self.cleanup_state.executing
+            || self.ach_sync_rx.is_some()
+            || !self.info_loading_ids.is_empty()
+            || !self.toasts.is_empty()
+            || self.update_modal_open
+            || matches!(
+                self.update_phase,
+                UpdatePhase::Checking | UpdatePhase::Downloading { .. }
+            )
+            || (self.config.effects.shader_style != crate::models::ShaderStyle::Off)
+            || (self.config.effects.particle_style != crate::models::ParticleStyle::Off)
+            || (self.config.cursor.shape != crate::models::CursorShape::System && focused);
+
+        if self.config.effects.pause_when_unfocused && !focused && self.scan_done_rx.is_none() {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if self.config.low_motion_idle && !had_pointer_move && !self.immersive_mode {
+            ctx.request_repaint_after(Duration::from_millis(66));
+        } else if animating {
+            let ms = match self.config.effects.quality_mode {
+                QualityMode::Eco => 33,
+                QualityMode::Balanced => 16,
+                QualityMode::Fluid => 8,
+            };
+            ctx.request_repaint_after(Duration::from_millis(ms));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn on_exit(&mut self) {
+        if let Some(ref job) = self.backfill_job {
+            job.cancel();
+        }
+        if self.last_window_size.x >= 800.0 && self.last_window_size.y >= 500.0 {
+            self.config.window_width = self.last_window_size.x;
+            self.config.window_height = self.last_window_size.y;
+            self.config_dirty = true;
+        }
+        self.flush_saves();
+    }
+}

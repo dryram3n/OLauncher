@@ -1,0 +1,54 @@
+[package]
+name = "olauncher"
+version = "0.1.0"
+edition = "2024"
+description = "Low-footprint, customizable unified game launcher built in pure Rust"
+license = "MIT"
+
+[[bin]]
+name = "olauncher"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "wgpu_no_default_features"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "wgsl"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+walkdir = "3.1"
+rayon = "1.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico", "bmp"] }
+gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
+rodio = { version = "0.23", default-features = false, features = ["playback"] }
+rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }
+ureq = { version = "3.6", default-features = false, features = ["native-tls-no-default", "gzip", "json"] }
+directories = "6.0"
+crossbeam-channel = "0.5"
+open = "5.4"
+winreg = "0.56"
+bytemuck = { version = "1.22", features = ["derive"] }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Graphics_Gdi",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
