@@ -137,6 +137,7 @@ pub struct OLauncherApp {
     // System Tray, True Sleep Mode & Global Hotkey
     tray: TrayController,
     hidden_to_tray: bool,
+    background_hide_frames: u8,
     allow_real_quit: bool,
     sleeping_low_ram: bool,
 
@@ -369,6 +370,7 @@ impl OLauncherApp {
 
             tray,
             hidden_to_tray: cli_background,
+            background_hide_frames: if cli_background { 4 } else { 0 },
             allow_real_quit: false,
             sleeping_low_ram: false,
 
@@ -2166,23 +2168,19 @@ fn set_windows_autostart(_enable: bool) -> Result<(), String> {
 }
 
 impl eframe::App for OLauncherApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        let ctx = &ctx;
-        let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
-        self.last_frame = now;
-        let time = self.start_time.elapsed().as_secs_f32();
+    /// Runs before every `ui` call and, crucially, also while the window is hidden in the tray
+    /// (eframe 0.38 skips `ui` entirely for hidden windows). Everything that must keep working
+    /// while hidden lives here: tray commands, the global hotkey, close-to-tray, process
+    /// reaping (playtime), background jobs and saves.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let (focused, close_req) = ctx.input(|i| (i.focused, i.viewport().close_requested()));
 
-        let (focused, screen, pointer_pos, had_pointer_move, close_req) = ctx.input(|i| {
-            (
-                i.focused,
-                i.content_rect(),
-                i.pointer.hover_pos(),
-                i.pointer.delta().length_sq() > 0.25,
-                i.viewport().close_requested(),
-            )
-        });
+        // eframe always shows the first frame; for `--background` launches hide it again.
+        if self.background_hide_frames > 0 {
+            self.background_hide_frames -= 1;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            ctx.request_repaint();
+        }
 
         // Close-to-tray interception (enters True Sleep Mode to drop RAM footprint)
         if close_req && self.config.close_to_tray && !self.allow_real_quit {
@@ -2198,13 +2196,35 @@ impl eframe::App for OLauncherApp {
 
         self.poll_tray_and_sleep(ctx, focused);
 
-        // When hidden in System Tray Sleep Mode, skip UI rendering and wake every 1.5s
         if self.hidden_to_tray {
             // Keep the lightweight bookkeeping alive while hidden: reap exited game processes
             // (so playtime is measured at the real exit time, not when the window returns),
             // finish scans/updates, and flush saves.
             self.poll_background(ctx);
             ctx.request_repaint_after(Duration::from_millis(1500));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
+        self.last_frame = now;
+        let time = self.start_time.elapsed().as_secs_f32();
+
+        let (focused, screen, pointer_pos, had_pointer_move) = ctx.input(|i| {
+            (
+                i.focused,
+                i.content_rect(),
+                i.pointer.hover_pos(),
+                i.pointer.delta().length_sq() > 0.25,
+            )
+        });
+
+        // Tray/sleep handling lives in `App::logic`, which eframe keeps calling while the
+        // window is hidden. While hidden no UI is drawn here.
+        if self.hidden_to_tray {
             return;
         }
 

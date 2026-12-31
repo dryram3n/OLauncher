@@ -353,7 +353,9 @@ pub fn decode_presentmon_console(bytes: &[u8]) -> String {
                 >= 3);
     if looks_utf16 {
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let start = if units.first() == Some(&0xFEFF) { 1 } else { 0 };
@@ -1233,12 +1235,12 @@ pub fn build_live_tips(
         }
         _ => {}
     }
-    if !metrics.frame_gen_active {
-        if let Some(first) = tech.frame_gen.first() {
-            tips.push(format!(
-                "{first} is loaded. Turn on frame generation in the game video settings to use it."
-            ));
-        }
+    if !metrics.frame_gen_active
+        && let Some(first) = tech.frame_gen.first()
+    {
+        tips.push(format!(
+            "{first} is loaded. Turn on frame generation in the game video settings to use it."
+        ));
     }
     if tech.state == TechScanState::Denied && tips.len() < 2 {
         tips.push(
@@ -1440,6 +1442,7 @@ pub fn match_target_foreground(
 }
 
 /// Clamp an overlay rectangle so it always remains reachable within the monitor bounds.
+#[allow(clippy::too_many_arguments)]
 pub fn clamp_overlay_rect(
     x: i32,
     y: i32,
@@ -3111,6 +3114,7 @@ mod win {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_text(
         hdc: HDC,
         text: &str,
@@ -3262,7 +3266,7 @@ mod win {
                 let user32 = wide("user32.dll");
                 let hmod = GetModuleHandleW(user32.as_ptr());
                 if !hmod.is_null() {
-                    let proc = GetProcAddress(hmod, b"GetDpiForWindow\0".as_ptr());
+                    let proc = GetProcAddress(hmod, c"GetDpiForWindow".as_ptr().cast());
                     if let Some(p) = proc {
                         let f: GetDpiForWindowFn = std::mem::transmute(p);
                         let dpi = f(hwnd);
@@ -3382,6 +3386,7 @@ mod win {
         (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rad
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_rounded_rect_rgb(
         pixels: &mut [u32],
         stride: usize,
@@ -3429,6 +3434,7 @@ mod win {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_glow_dot(
         pixels: &mut [u32],
         stride: usize,
@@ -3462,6 +3468,7 @@ mod win {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_rect_rgb(
         pixels: &mut [u32],
         stride: usize,
@@ -3601,7 +3608,7 @@ mod win {
                     biHeight: -win_h, // top-down
                     biPlanes: 1,
                     biBitCount: 32,
-                    biCompression: BI_RGB as u32,
+                    biCompression: BI_RGB,
                     biSizeImage: 0,
                     biXPelsPerMeter: 0,
                     biYPelsPerMeter: 0,
@@ -4310,6 +4317,7 @@ mod win {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
     use crate::models::OverlayConfig;

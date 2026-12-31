@@ -162,29 +162,29 @@ fn clean_inline_markdown(input: &str) -> String {
     let mut without_links = String::with_capacity(input.len());
     let mut i = 0;
     while i < chars.len() {
-        if chars[i] == '[' {
-            if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']') {
-                let close = i + 1 + close_rel;
-                if close + 1 < chars.len() && chars[close + 1] == '(' {
-                    if let Some(close_paren_rel) = chars[close + 2..].iter().position(|&c| c == ')')
-                    {
-                        for c in &chars[i + 1..close] {
-                            without_links.push(*c);
-                        }
-                        i = close + 2 + close_paren_rel + 1;
-                        continue;
-                    }
+        if chars[i] == '['
+            && let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == ']')
+        {
+            let close = i + 1 + close_rel;
+            if close + 1 < chars.len()
+                && chars[close + 1] == '('
+                && let Some(close_paren_rel) = chars[close + 2..].iter().position(|&c| c == ')')
+            {
+                for c in &chars[i + 1..close] {
+                    without_links.push(*c);
                 }
+                i = close + 2 + close_paren_rel + 1;
+                continue;
             }
         }
-        if chars[i] == '<' {
-            if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == '>') {
-                let inner: String = chars[i + 1..i + 1 + close_rel].iter().collect();
-                if inner.starts_with("http://") || inner.starts_with("https://") {
-                    without_links.push_str(&inner);
-                    i = i + 1 + close_rel + 1;
-                    continue;
-                }
+        if chars[i] == '<'
+            && let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == '>')
+        {
+            let inner: String = chars[i + 1..i + 1 + close_rel].iter().collect();
+            if inner.starts_with("http://") || inner.starts_with("https://") {
+                without_links.push_str(&inner);
+                i = i + 1 + close_rel + 1;
+                continue;
             }
         }
         without_links.push(chars[i]);
@@ -851,15 +851,13 @@ fn apply_update_helper_inner(args: &[String]) -> Result<(), String> {
         return Err(e);
     }
 
-    if relaunch {
-        if let Err(e) = spawn_updated(&target) {
-            let _ = fs::remove_file(&target);
-            if had_target {
-                let _ = fs::rename(&backup, &target);
-                let _ = spawn_updated(&target);
-            }
-            return Err(e);
+    if relaunch && let Err(e) = spawn_updated(&target) {
+        let _ = fs::remove_file(&target);
+        if had_target {
+            let _ = fs::rename(&backup, &target);
+            let _ = spawn_updated(&target);
         }
+        return Err(e);
     }
 
     append_update_log(&format!(

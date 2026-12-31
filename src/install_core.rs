@@ -131,10 +131,10 @@ pub fn clean_path_string(path: &Path) -> String {
 }
 
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b)) {
-        if ca == cb {
-            return true;
-        }
+    if let (Ok(ca), Ok(cb)) = (fs::canonicalize(a), fs::canonicalize(b))
+        && ca == cb
+    {
+        return true;
     }
     let norm = |p: &Path| {
         p.to_string_lossy()
@@ -155,10 +155,14 @@ pub fn is_drive_root(path: &Path) -> bool {
         return true;
     }
     let mut comps = Path::new(&text).components();
-    match (comps.next(), comps.next(), comps.next()) {
-        (Some(std::path::Component::Prefix(_)), Some(std::path::Component::RootDir), None) => true,
-        _ => false,
-    }
+    matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (
+            Some(std::path::Component::Prefix(_)),
+            Some(std::path::Component::RootDir),
+            None
+        )
+    )
 }
 
 /// Expands `%VAR%` references (case-insensitive) in a user-typed path.
@@ -228,10 +232,10 @@ pub fn normalize_install_dir(raw: &str) -> Result<PathBuf, String> {
     if is_drive_root(&path) {
         return Err("Choose a folder inside a drive, not the drive itself.".to_string());
     }
-    if let Some(parent) = path.parent() {
-        if parent.as_os_str().is_empty() {
-            return Err("Choose a folder on a local drive.".to_string());
-        }
+    if let Some(parent) = path.parent()
+        && parent.as_os_str().is_empty()
+    {
+        return Err("Choose a folder on a local drive.".to_string());
     }
     Ok(path)
 }
@@ -601,30 +605,25 @@ pub fn probe_existing_install(info: &RegistryInfo) -> Option<ExistingInstall> {
     if let Some(p) = info.install_path.as_ref() {
         dir = Some(p.clone());
     }
-    if dir.is_none() {
-        if let Some(p) = info.own_location.as_ref() {
-            dir = Some(p.clone());
-        }
+    if dir.is_none()
+        && let Some(p) = info.own_location.as_ref()
+    {
+        dir = Some(p.clone());
     }
-    if dir.is_none() {
-        if let Some(p) = info.legacy_location.as_ref() {
-            if exe_path_in(p).is_file()
-                || p.join("unins000.exe").is_file()
-                || info.legacy_key_present
-            {
-                dir = Some(p.clone());
-            }
-        }
+    if dir.is_none()
+        && let Some(p) = info.legacy_location.as_ref()
+        && (exe_path_in(p).is_file() || p.join("unins000.exe").is_file() || info.legacy_key_present)
+    {
+        dir = Some(p.clone());
     }
     if dir.is_none() && exe_path_in(&default_dir).is_file() {
         dir = Some(default_dir.clone());
     }
-    if dir.is_none() {
-        if let Some(unins) = info.legacy_uninstaller.as_ref() {
-            if let Some(parent) = unins.parent() {
-                dir = Some(parent.to_path_buf());
-            }
-        }
+    if dir.is_none()
+        && let Some(unins) = info.legacy_uninstaller.as_ref()
+        && let Some(parent) = unins.parent()
+    {
+        dir = Some(parent.to_path_buf());
     }
     if dir.is_none() && registry_indicated && info.legacy_key_present {
         // Registry claims an install even though the location is unknown.
@@ -863,15 +862,13 @@ pub fn remove_registry_for_install(exe: &Path) {
     }
 
     // Startup entry, only when it belongs to this installation.
-    if let Some(raw) = info.run_value.as_deref() {
-        if parse_run_target(raw)
+    if let Some(raw) = info.run_value.as_deref()
+        && parse_run_target(raw)
             .map(|p| same_path(&p, exe))
             .unwrap_or(false)
-        {
-            if let Ok(run) = hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_WRITE) {
-                let _ = run.delete_value(RUN_VALUE);
-            }
-        }
+        && let Ok(run) = hkcu.open_subkey_with_flags(RUN_SUBKEY, KEY_WRITE)
+    {
+        let _ = run.delete_value(RUN_VALUE);
     }
 }
 

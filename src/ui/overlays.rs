@@ -39,6 +39,7 @@ struct PaletteRow {
     action: PaletteAction,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_command_palette(
     ctx: &egui::Context,
     query: &mut String,

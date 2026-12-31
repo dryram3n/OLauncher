@@ -984,15 +984,15 @@ impl eframe::App for SetupApp {
         };
 
         let busy = matches!(self.page, Page::Progress) && self.progress.is_some();
-        if let Some(progress) = &mut self.progress {
-            if busy {
-                let k = (dt * 10.0).min(1.0);
-                progress.fraction_shown += (progress.fraction_target - progress.fraction_shown) * k;
-                if (progress.fraction_target - progress.fraction_shown).abs() < 0.0015 {
-                    progress.fraction_shown = progress.fraction_target;
-                }
-                ctx.request_repaint_after(Duration::from_millis(16));
+        if let Some(progress) = &mut self.progress
+            && busy
+        {
+            let k = (dt * 10.0).min(1.0);
+            progress.fraction_shown += (progress.fraction_target - progress.fraction_shown) * k;
+            if (progress.fraction_target - progress.fraction_shown).abs() < 0.0015 {
+                progress.fraction_shown = progress.fraction_target;
             }
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
         if busy {
             if ctx.input(|i| i.viewport().close_requested()) {

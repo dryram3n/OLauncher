@@ -1,6 +1,6 @@
 [package]
 name = "olauncher"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Low-footprint, customizable unified game launcher built in pure Rust"
 license = "MIT"
