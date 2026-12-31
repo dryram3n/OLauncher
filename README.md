@@ -27,9 +27,11 @@ Download the latest `OLauncher-Setup-v*.exe` from [GitHub Releases](https://gith
 Releases are built and published automatically by `.github/workflows/release.yml` when a `v*` tag matching `Cargo.toml` is pushed:
 
 ```powershell
-# Bump version in Cargo.toml first, then:
+# Bump version in Cargo.toml, refresh Cargo.lock, commit, then tag:
+cargo check
+git commit -am "Release v0.1.1"
 git tag v0.1.1
-git push origin v0.1.1
+git push origin main v0.1.1
 ```
 
 ## Build and Run
