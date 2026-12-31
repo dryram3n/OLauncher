@@ -17,7 +17,7 @@
   <a href="https://github.com/dryram3n/OLauncher/releases/latest"><img src="https://img.shields.io/github/v/release/dryram3n/OLauncher?style=flat-square&label=Release&labelColor=141821&color=253042" alt="Latest release" /></a>
   <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-253042?style=flat-square&labelColor=141821" alt="Windows 10/11" />
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-2024-253042?style=flat-square&logo=rust&logoColor=E5AE7C&labelColor=141821" alt="Rust 2024" /></a>
-  <img src="https://img.shields.io/badge/License-MIT-253042?style=flat-square&labelColor=141821" alt="MIT License" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-253042?style=flat-square&labelColor=141821" alt="MIT License" /></a>
 </p>
 
 <p align="center">

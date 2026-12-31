@@ -1050,16 +1050,16 @@ fn net_guards_vanity_extraction_cache_freshness_and_vram_rejection() {
 
     // Steam profile URL & vanity extraction
     assert_eq!(
-        extract_vanity_or_id("https://steamcommunity.com/profiles/76561198134301852/"),
-        "76561198134301852"
+        extract_vanity_or_id("https://steamcommunity.com/profiles/76561198000000001/"),
+        "76561198000000001"
     );
     assert_eq!(
         extract_vanity_or_id("https://steamcommunity.com/id/my_cool_name/"),
         "my_cool_name"
     );
     assert_eq!(
-        extract_vanity_or_id("76561198134301852"),
-        "76561198134301852"
+        extract_vanity_or_id("76561198000000001"),
+        "76561198000000001"
     );
 
     // Failed empty cache entries must NOT be considered fresh
