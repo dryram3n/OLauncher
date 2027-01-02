@@ -49,18 +49,23 @@ pub fn dedup_and_merge_with_offline(
 
     for g in previous {
         prev_by_id.insert(g.id.clone(), g);
-        if let Some(ref d) = g.install_dir {
-            prev_by_dir.insert(d.trim_end_matches('\\').to_lowercase(), g);
+        // Never index Emulator ROMs by parent dir (multiple ROMs share one folder)
+        if g.source != GameSource::Emulator
+            && let Some(ref d) = g.install_dir
+        {
+            let norm = d.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+            prev_by_dir.insert(norm, g);
         }
     }
 
-    // Sort discovered so highest-priority sources win deduplication
+    // Sort discovered so highest-priority sources win deduplication deterministically
     let mut sorted = discovered;
     sorted.sort_by(|a, b| {
         b.source
             .priority()
             .cmp(&a.source.priority())
             .then_with(|| b.confidence.cmp(&a.confidence))
+            .then_with(|| a.id.cmp(&b.id))
     });
 
     let mut result: Vec<GameEntry> = Vec::new();
@@ -89,11 +94,15 @@ pub fn dedup_and_merge_with_offline(
 
     for mut entry in sorted {
         entry.installed = true;
-        let dir_key = entry
-            .install_dir
-            .as_deref()
-            .map(|d| d.trim_end_matches('\\').to_lowercase())
-            .filter(|s| !s.is_empty());
+        let dir_key = if entry.source == GameSource::Emulator {
+            None
+        } else {
+            entry
+                .install_dir
+                .as_deref()
+                .map(|d| d.replace('/', "\\").trim_end_matches('\\').to_lowercase())
+                .filter(|s| !s.is_empty())
+        };
         let exe_key = entry
             .exe_path
             .as_deref()
@@ -176,6 +185,10 @@ pub fn dedup_and_merge_with_offline(
             };
             entry.custom_args = prev.custom_args.clone();
             entry.custom_cwd = prev.custom_cwd.clone();
+            entry.launch_variants = prev.launch_variants.clone();
+            entry.active_variant = prev
+                .active_variant
+                .filter(|&idx| idx < entry.launch_variants.len());
             entry.notes = prev.notes.clone();
             if prev.user_modified {
                 entry.title = prev.title.clone();
@@ -239,6 +252,6 @@ pub fn dedup_and_merge_with_offline(
         }
     }
 
-    result.sort_by(|a, b| a.sort_title.cmp(&b.sort_title));
+    result.sort_by(|a, b| a.sort_title.cmp(&b.sort_title).then_with(|| a.id.cmp(&b.id)));
     result
 }

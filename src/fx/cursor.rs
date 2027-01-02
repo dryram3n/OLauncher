@@ -43,20 +43,29 @@ impl CustomCursor {
         theme: &ThemeConfig,
     ) {
         if cfg.shape == CursorShape::System {
+            self.smoothed = None;
+            self.trail.clear();
+            self.ripples.clear();
             return;
         }
 
         let cur_icon = ctx.output(|o| o.cursor_icon);
-        let hovering_interactive = matches!(
+        // Keep native OS cursor visible over text inputs and resize edges for usability
+        if matches!(
             cur_icon,
-            CursorIcon::PointingHand
-                | CursorIcon::Text
-                | CursorIcon::Grab
-                | CursorIcon::Grabbing
+            CursorIcon::Text
                 | CursorIcon::ResizeHorizontal
                 | CursorIcon::ResizeVertical
                 | CursorIcon::ResizeNeSw
                 | CursorIcon::ResizeNwSe
+        ) {
+            self.smoothed = None;
+            self.trail.clear();
+            return;
+        }
+        let hovering_interactive = matches!(
+            cur_icon,
+            CursorIcon::PointingHand | CursorIcon::Grab | CursorIcon::Grabbing
         );
         let (pointer_pos, primary_down, primary_pressed, focused) = ctx.input(|i| {
             (
@@ -68,12 +77,19 @@ impl CustomCursor {
         });
 
         if !focused {
+            self.smoothed = None;
+            self.trail.clear();
+            self.ripples.clear();
             return;
         }
 
         let Some(target) = pointer_pos else {
+            self.smoothed = None;
+            self.trail.clear();
             return;
         };
+
+        let dt = dt.clamp(0.0, 0.05);
 
         // Hide the OS cursor inside the app viewport when a custom cursor is active
         ctx.set_cursor_icon(CursorIcon::None);
@@ -101,7 +117,7 @@ impl CustomCursor {
                 .trail
                 .back()
                 .is_none_or(|last| last.pos.distance_sq(pos) > 2.0);
-            if self.sample_accum >= 0.008 || moved {
+            if self.sample_accum >= 0.008 && moved {
                 self.sample_accum = 0.0;
                 self.trail.push_back(TrailPoint { pos, age: 0.0 });
                 let cap = cfg.trail_length.clamp(2, 40) * 2;
@@ -213,16 +229,26 @@ impl CustomCursor {
                 painter.circle_filled(pos, 1.8 * scale, rgba(theme.text, op));
             }
             CursorShape::Blade => {
-                let pts = vec![
-                    pos,
-                    pos + Vec2::new(1.5, 17.0) * scale,
-                    pos + Vec2::new(6.2, 12.2) * scale,
-                    pos + Vec2::new(13.5, 11.4) * scale,
-                ];
+                // Split concave chevron into two convex triangles + clean outline stroke
+                let tip = pos;
+                let left_wing = pos + Vec2::new(1.5, 17.0) * scale;
+                let notch = pos + Vec2::new(6.2, 12.2) * scale;
+                let right_wing = pos + Vec2::new(13.5, 11.4) * scale;
+                let fill = rgba(theme.bg, 0.85 * op);
+                let stroke = Stroke::new(1.6, rgba(color_rgb, op));
                 painter.add(egui::Shape::convex_polygon(
-                    pts,
-                    rgba(theme.bg, 0.85 * op),
-                    Stroke::new(1.6, rgba(color_rgb, op)),
+                    vec![tip, left_wing, notch],
+                    fill,
+                    Stroke::NONE,
+                ));
+                painter.add(egui::Shape::convex_polygon(
+                    vec![tip, notch, right_wing],
+                    fill,
+                    Stroke::NONE,
+                ));
+                painter.add(egui::Shape::closed_line(
+                    vec![tip, left_wing, notch, right_wing],
+                    stroke,
                 ));
                 painter.circle_filled(pos, 1.6 * scale, rgba(color_rgb, op));
             }

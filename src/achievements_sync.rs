@@ -4,6 +4,7 @@ use crate::progression::{ExternalAchievementItem, ExternalGameAchievements, Sour
 use crate::storage::now_epoch;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 pub struct SyncOutput {
@@ -149,17 +150,32 @@ pub fn sync_external_achievements(
                     let mut saw_private = false;
                     let mut first_err: Option<String> = None;
 
+                    let saw_invalid_key_flag = AtomicBool::new(false);
+                    let saw_private_flag = AtomicBool::new(false);
+
                     let outcomes: Vec<AchFetchOutcome> = thread::scope(|s| {
                         let chunks_len = steam_games.len().div_ceil(4).max(1);
                         let mut handles = Vec::new();
+                        let abort_inv = &saw_invalid_key_flag;
+                        let abort_priv = &saw_private_flag;
                         for chunk in steam_games.chunks(chunks_len) {
                             let sid = steam_id.as_str();
                             handles.push(s.spawn(move || {
                                 let mut local = Vec::with_capacity(chunk.len());
                                 for g in chunk {
+                                    if abort_inv.load(Ordering::Relaxed)
+                                        || abort_priv.load(Ordering::Relaxed)
+                                    {
+                                        break;
+                                    }
                                     let appid = g.source_id.as_deref().unwrap_or_default();
-                                    local
-                                        .push(fetch_steam_web_achievements(g, appid, api_key, sid));
+                                    let res = fetch_steam_web_achievements(g, appid, api_key, sid);
+                                    if matches!(res, AchFetchOutcome::InvalidKey) {
+                                        abort_inv.store(true, Ordering::Relaxed);
+                                    } else if matches!(res, AchFetchOutcome::PrivateProfile) {
+                                        abort_priv.store(true, Ordering::Relaxed);
+                                    }
+                                    local.push(res);
                                 }
                                 local
                             }));
@@ -381,17 +397,22 @@ pub fn sync_external_achievements(
 }
 
 pub fn extract_vanity_or_id(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
+    let trimmed = raw
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
     if let Some(pos) = trimmed.rfind("/profiles/") {
         return trimmed[pos + 10..]
-            .split('/')
+            .split(['/', '?', '#'])
             .next()
             .unwrap_or("")
             .to_string();
     }
     if let Some(pos) = trimmed.rfind("/id/") {
         return trimmed[pos + 4..]
-            .split('/')
+            .split(['/', '?', '#'])
             .next()
             .unwrap_or("")
             .to_string();

@@ -102,8 +102,10 @@ pub fn scan_epic(
                 let launch_exe = val
                     .get("LaunchExecutable")
                     .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(|s| install_path.join(s))
-                    .filter(|p| p.exists());
+                    .filter(|p| p.is_file());
                 let size_bytes = val.get("InstallSize").and_then(|v| v.as_u64()).unwrap_or(0);
                 let uri = if !namespace.is_empty() && !item_id.is_empty() && !app_name.is_empty() {
                     format!(
@@ -244,7 +246,15 @@ pub fn scan_epic(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim();
-                if loc.is_empty() || app_name.is_empty() {
+                let namespace_id = item
+                    .get("NamespaceId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if loc.is_empty()
+                    || app_name.is_empty()
+                    || app_name.starts_with("UE_")
+                    || namespace_id.eq_ignore_ascii_case("ue")
+                {
                     continue;
                 }
                 let p = PathBuf::from(loc);

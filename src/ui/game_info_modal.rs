@@ -362,6 +362,8 @@ pub fn render_game_info_modal(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 if !item.url.is_empty()
+                                                    && (item.url.starts_with("https://")
+                                                        || item.url.starts_with("http://"))
                                                     && ui.small_button("Open").clicked()
                                                 {
                                                     let _ = open::that(&item.url);

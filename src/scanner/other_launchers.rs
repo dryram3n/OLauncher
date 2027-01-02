@@ -432,13 +432,15 @@ fn scan_vicelauncher(
         }
     }
 
+    let mut probed: HashSet<String> = HashSet::new();
     let mut candidates: Vec<(bool, bool, u64, PathBuf, GameEntry)> = Vec::new();
     for dir in probe_dirs {
         let norm = dir.to_string_lossy().to_lowercase();
-        if !seen.insert(norm) {
+        if !probed.insert(norm.clone()) || seen.contains(&norm) {
             continue;
         }
         if let Some(mut entry) = detect_vicelauncher_dir(&dir) {
+            seen.insert(norm);
             entry.added_epoch = now;
             // Mark every ViceLauncher directory as owned so standalone scan never duplicates spare archives
             owned_dirs.push(dir.clone());

@@ -88,6 +88,8 @@ pub struct LibraryActions {
     pub open_add_game: bool,
     pub open_add_collection: bool,
     pub delete_collection: Option<String>,
+    pub open_smart_playlist_builder: bool,
+    pub delete_smart_playlist: Option<String>,
     pub hovered_game_id: Option<String>,
     pub sound_filter: bool,
 }
@@ -126,6 +128,7 @@ pub fn render_sidebar(
     ui: &mut Ui,
     config: &AppConfig,
     stats: &SidebarStats,
+    smart_playlist_counts: &[(String, usize)],
     drives: &[DriveInfo],
     active_tab: &mut LibraryViewTab,
     actions: &mut LibraryActions,
@@ -181,6 +184,17 @@ pub fn render_sidebar(
                     *active_tab = LibraryViewTab::Recent;
                 },
             );
+            sidebar_item(
+                ui,
+                "Play Next",
+                config.play_next_queue.len(),
+                *active_tab == LibraryViewTab::PlayNext,
+                Some(theme.accent_secondary),
+                theme,
+                || {
+                    *active_tab = LibraryViewTab::PlayNext;
+                },
+            );
             if stats.emu_count > 0 {
                 sidebar_item(
                     ui,
@@ -233,6 +247,52 @@ pub fn render_sidebar(
                         ui.close();
                     }
                 });
+            }
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                sidebar_heading(ui, "SMART PLAYLISTS", theme);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(
+                        ui,
+                        IconKind::Plus,
+                        "New smart playlist",
+                        20.0,
+                        false,
+                        theme,
+                    )
+                    .clicked()
+                    {
+                        actions.open_smart_playlist_builder = true;
+                    }
+                });
+            });
+            for sp in &config.smart_playlists {
+                let count = smart_playlist_counts
+                    .iter()
+                    .find(|(id, _)| id == &sp.id)
+                    .map(|(_, c)| *c)
+                    .unwrap_or(0);
+                let is_active = *active_tab == LibraryViewTab::SmartPlaylist(sp.id.clone());
+                let resp = sidebar_item_resp(
+                    ui,
+                    &sp.name,
+                    count,
+                    is_active,
+                    Some(theme.accent_secondary),
+                    theme,
+                );
+                if resp.clicked() {
+                    *active_tab = LibraryViewTab::SmartPlaylist(sp.id.clone());
+                }
+                if !sp.builtin {
+                    resp.context_menu(|ui| {
+                        if ui.button("Delete Smart Playlist").clicked() {
+                            actions.delete_smart_playlist = Some(sp.id.clone());
+                            ui.close();
+                        }
+                    });
+                }
             }
 
             if !stats.active_sources.is_empty() {
@@ -448,7 +508,7 @@ pub fn render_library_main(
     ui.horizontal_wrapped(|ui| {
         let search_w = (ui.available_width() * 0.36).clamp(150.0, 340.0);
         let search_box = egui::Frame::new()
-            .fill(rgba(theme.surface, 0.85))
+            .fill(rgba(theme.surface, theme.surface_opacity.clamp(0.35, 1.0)))
             .stroke(Stroke::new(1.0, rgba(theme.border, theme.border_opacity)))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::symmetric(10, 5));
@@ -732,8 +792,11 @@ fn render_spotlight_banner(
     let cr = CornerRadius::same((theme.card_radius + 2.0).round().clamp(4.0, 24.0) as u8);
 
     // Base fill
-    ui.painter()
-        .rect_filled(rect, cr, rgba(theme.surface_elevated, 0.72));
+    ui.painter().rect_filled(
+        rect,
+        cr,
+        rgba(theme.surface_elevated, theme.surface_opacity.clamp(0.35, 0.96)),
+    );
 
     // Hero background art faded nicely
     if let Some((tex, dom)) = art.get_hero(game) {
@@ -826,16 +889,48 @@ fn render_spotlight_banner(
         },
     );
     let t_clip = ui.painter().with_clip_rect(Rect::from_min_max(
-        Pos2::new(x, rect.top() + 40.0),
-        Pos2::new(x + max_title_w, rect.top() + 74.0),
+        Pos2::new(x, rect.top() + 36.0),
+        Pos2::new(x + max_title_w, rect.top() + 98.0),
     ));
-    t_clip.text(
-        Pos2::new(x, rect.top() + 56.0),
-        Align2::LEFT_CENTER,
-        &game.title,
-        semi_font(22.0),
-        rgb(theme.text),
-    );
+    let drew_logo = if let Some(logo_tex) = art.get_logo(game) {
+        let sz = logo_tex.resolution_vec2();
+        if sz.x > 1.0 && sz.y > 1.0 {
+            let max_h = 34.0;
+            let max_w = max_title_w.min(280.0);
+            let scale = (max_h / sz.y).min(max_w / sz.x);
+            let lw = sz.x * scale;
+            let lh = sz.y * scale;
+            let logo_rect = Rect::from_min_size(
+                Pos2::new(x, rect.top() + 56.0 - lh * 0.5),
+                Vec2::new(lw, lh),
+            );
+            t_clip.rect_filled(
+                logo_rect.expand2(Vec2::new(8.0, 4.0)),
+                CornerRadius::same(8),
+                rgba(theme.bg, 0.42),
+            );
+            t_clip.image(
+                logo_tex.id(),
+                logo_rect,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !drew_logo {
+        t_clip.text(
+            Pos2::new(x, rect.top() + 56.0),
+            Align2::LEFT_CENTER,
+            &game.title,
+            semi_font(22.0),
+            rgb(theme.text),
+        );
+    }
     let meta = format!(
         "{}  ·  {}  ·  {}  ·  {}",
         game.source.label(),

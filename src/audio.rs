@@ -24,6 +24,8 @@ pub enum UiSound {
     Error,
     Cleanup,
     Streak,
+    WheelTick,
+    WheelWin,
 }
 
 impl UiSound {
@@ -45,6 +47,8 @@ impl UiSound {
         UiSound::Error,
         UiSound::Cleanup,
         UiSound::Streak,
+        UiSound::WheelTick,
+        UiSound::WheelWin,
     ];
 
     pub fn label(self) -> &'static str {
@@ -66,6 +70,8 @@ impl UiSound {
             UiSound::Error => "Error",
             UiSound::Cleanup => "Cleanup",
             UiSound::Streak => "Streak",
+            UiSound::WheelTick => "Wheel Tick",
+            UiSound::WheelWin => "Wheel Win",
         }
     }
 }
@@ -74,7 +80,8 @@ const SAMPLE_RATE: u32 = 44100;
 
 pub struct AudioEngine {
     sink_handle: Option<MixerDeviceSink>,
-    last_hover: std::time::Instant,
+    last_hover: Option<std::time::Instant>,
+    last_sink_retry: Option<std::time::Instant>,
     cached_profile: Option<SoundProfile>,
     cached_buffers: HashMap<UiSound, Vec<f32>>,
 }
@@ -84,7 +91,8 @@ impl AudioEngine {
         let sink_handle = DeviceSinkBuilder::open_default_sink().ok();
         Self {
             sink_handle,
-            last_hover: std::time::Instant::now() - std::time::Duration::from_secs(1),
+            last_hover: None,
+            last_sink_retry: None,
             cached_profile: None,
             cached_buffers: HashMap::new(),
         }
@@ -111,10 +119,23 @@ impl AudioEngine {
                 if !cfg.play_on_hover {
                     return;
                 }
-                if self.last_hover.elapsed().as_millis() < 48 {
+                if let Some(prev) = self.last_hover
+                    && prev.elapsed().as_millis() < 48
+                {
                     return;
                 }
-                self.last_hover = std::time::Instant::now();
+                self.last_hover = Some(std::time::Instant::now());
+            }
+            UiSound::WheelTick => {
+                if !cfg.play_on_click {
+                    return;
+                }
+                if let Some(prev) = self.last_hover
+                    && prev.elapsed().as_millis() < 24
+                {
+                    return;
+                }
+                self.last_hover = Some(std::time::Instant::now());
             }
             UiSound::Select
             | UiSound::Back
@@ -128,7 +149,7 @@ impl AudioEngine {
                     return;
                 }
             }
-            UiSound::Launch => {
+            UiSound::Launch | UiSound::WheelWin => {
                 if !cfg.play_on_launch {
                     return;
                 }
@@ -146,7 +167,13 @@ impl AudioEngine {
         }
 
         if self.sink_handle.is_none() {
-            self.sink_handle = DeviceSinkBuilder::open_default_sink().ok();
+            let can_retry = self
+                .last_sink_retry
+                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
+            if can_retry {
+                self.last_sink_retry = Some(std::time::Instant::now());
+                self.sink_handle = DeviceSinkBuilder::open_default_sink().ok();
+            }
         }
         if self.sink_handle.is_none() {
             return;
@@ -277,6 +304,8 @@ pub fn synthesize_unit(kind: UiSound, profile: SoundProfile, sr: u32) -> Vec<f32
         UiSound::Error => 0.18,
         UiSound::Cleanup => 0.26,
         UiSound::Streak => 0.36,
+        UiSound::WheelTick => 0.028,
+        UiSound::WheelWin => 0.56,
     };
 
     let total = (dur_s * sr as f32).ceil() as usize;
@@ -788,6 +817,54 @@ pub fn synthesize_unit(kind: UiSound, profile: SoundProfile, sr: u32) -> Vec<f32
                 tone_gain * 0.92,
                 1.8,
             );
+        }
+        // Crisp roulette peg-click tick (tactile wooden/brass flapper)
+        UiSound::WheelTick => {
+            add_noise_tap(
+                &mut buf,
+                sr,
+                0.0,
+                0.011,
+                tap_cutoff * 1.45,
+                0.78,
+                noise_gain * 0.95,
+                0xff11,
+            );
+            add_flat_tone(
+                &mut buf,
+                sr,
+                0.0,
+                0.018,
+                820.0 * pitch_scale,
+                tone_gain * 0.82,
+                3.6,
+            );
+            add_flat_tone(
+                &mut buf,
+                sr,
+                0.0,
+                0.012,
+                1480.0 * pitch_scale,
+                tone_gain * 0.35,
+                4.2,
+            );
+        }
+        // Bright celebratory chord when roulette wheel lands on winner
+        UiSound::WheelWin => {
+            add_noise_tap(
+                &mut buf,
+                sr,
+                0.0,
+                0.015,
+                tap_cutoff * 1.2,
+                0.55,
+                noise_gain * 0.40,
+                0xff22,
+            );
+            add_flat_tone(&mut buf, sr, 0.0, 0.22, 523.25 * pitch_scale, tone_gain * 0.95, 2.0);
+            add_flat_tone(&mut buf, sr, 0.06, 0.24, 659.25 * pitch_scale, tone_gain * 0.92, 1.9);
+            add_flat_tone(&mut buf, sr, 0.12, 0.28, 783.99 * pitch_scale, tone_gain * 0.95, 1.8);
+            add_flat_tone(&mut buf, sr, 0.18, 0.36, 1046.50 * pitch_scale, tone_gain * 1.05, 1.7);
         }
     }
 

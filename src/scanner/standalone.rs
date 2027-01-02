@@ -454,16 +454,16 @@ pub(crate) fn analyze_candidate_dir(dir: &Path, in_known_game_root: bool) -> Opt
             if !p.is_dir() {
                 continue;
             }
-            if !has_unreal {
-                let ship_dir = p.join("Binaries").join("Win64");
-                if let Some(ship) = find_shipping_exe(&ship_dir) {
-                    let sz = fs::metadata(&ship).map(|m| m.len()).unwrap_or(0);
-                    exes.push((ship, sz, 65));
-                    has_unreal = true;
-                }
-                if p.join("Content").join("Paks").is_dir() {
-                    has_unreal = true;
-                }
+            // Always search <ProjectName>/Binaries/Win64/*-Win64-Shipping.exe even if Engine/Binaries
+            // already set has_unreal above (standard UE4/UE5 packaged layout).
+            let ship_dir = p.join("Binaries").join("Win64");
+            if let Some(ship) = find_shipping_exe(&ship_dir) {
+                let sz = fs::metadata(&ship).map(|m| m.len()).unwrap_or(0);
+                exes.push((ship, sz, 65));
+                has_unreal = true;
+            }
+            if p.join("Content").join("Paks").is_dir() {
+                has_unreal = true;
             }
             let sub_low = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if matches!(sub_low.as_str(), "bin" | "bin64" | "x64" | "win64" | "game") {
@@ -1027,8 +1027,35 @@ pub(crate) fn resolve_game_root_from_exe(exe: &Path) -> Option<PathBuf> {
         }
         break;
     }
-    // Never accept a bare drive root like "E:\"
-    cur.file_name()?;
+    // Never accept a bare drive root like "E:\" or a common container root like "D:\Games"
+    let fname = cur
+        .file_name()
+        .and_then(|n| n.to_str())?
+        .to_ascii_lowercase();
+    if matches!(
+        fname.as_str(),
+        "games"
+            | "pc games"
+            | "steamlibrary"
+            | "steamapps"
+            | "common"
+            | "program files"
+            | "program files (x86)"
+            | "desktop"
+            | "downloads"
+            | "documents"
+            | "users"
+    ) {
+        return None;
+    }
+    if let Ok(home) = std::env::var("USERPROFILE")
+        && cur
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(home.trim_end_matches('\\'))
+    {
+        return None;
+    }
     Some(cur)
 }
 

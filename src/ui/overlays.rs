@@ -29,6 +29,7 @@ pub enum PaletteTab {
     DriveRadar,
     Overlay,
     Settings,
+    AppSettings,
 }
 
 struct PaletteRow {
@@ -105,10 +106,17 @@ pub fn render_command_palette(
         ),
         (
             "VIEW",
-            "Open Settings",
-            "Themes, Vulkan/DX12, Tray, Audio & Style Packs",
+            "Open Customize Studio",
+            "Themes, layout, shaders, particles, cursor & audio",
             theme.text_muted,
             PaletteAction::SwitchTab(PaletteTab::Settings),
+        ),
+        (
+            "VIEW",
+            "Open Settings & Updates",
+            "Updates, app info, hotkeys, scanner, integrations & diagnostics",
+            theme.accent,
+            PaletteAction::SwitchTab(PaletteTab::AppSettings),
         ),
         (
             "VIEW",
@@ -242,12 +250,15 @@ pub fn render_command_palette(
         *selected_idx = rows.len() - 1;
     }
 
-    if ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !rows.is_empty() {
+    let key_down = ctx.input(|i| i.key_pressed(Key::ArrowDown)) && !rows.is_empty();
+    let key_up = ctx.input(|i| i.key_pressed(Key::ArrowUp)) && !rows.is_empty();
+    if key_down {
         *selected_idx = (*selected_idx + 1) % rows.len();
     }
-    if ctx.input(|i| i.key_pressed(Key::ArrowUp)) && !rows.is_empty() {
+    if key_up {
         *selected_idx = (*selected_idx + rows.len() - 1) % rows.len();
     }
+    let key_nav_changed = key_down || key_up;
     if ctx.input(|i| i.key_pressed(Key::Enter))
         && let Some(row) = rows.get(*selected_idx)
     {
@@ -280,12 +291,15 @@ pub fn render_command_palette(
                 let resp = ui.add_sized(
                     Vec2::new(ui.available_width() - 48.0, 28.0),
                     egui::TextEdit::singleline(query)
+                        .id(egui::Id::unique("cmd_palette_search_input"))
                         .hint_text(
                             "Type a game, theme, view, or action... (Enter to run, Esc to close)",
                         )
                         .font(body_font(13.0)),
                 );
-                resp.request_focus();
+                if !resp.has_focus() {
+                    resp.request_focus();
+                }
                 if ui.small_button("Esc").clicked() {
                     result = PaletteAction::Close;
                 }
@@ -349,8 +363,12 @@ pub fn render_command_palette(
                                 });
                             });
                         let interact = frame_resp.response.interact(egui::Sense::click());
+                        if is_sel && key_nav_changed {
+                            interact.scroll_to_me(Some(egui::Align::Center));
+                        }
                         if interact.hovered() {
                             *selected_idx = idx;
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if interact.clicked() {
                             result = row.action.clone();
@@ -370,6 +388,7 @@ pub fn render_command_palette(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouletteMood {
     Any,
+    PlayNext,
     QuickSession,
     StoryDeep,
     UnplayedBacklog,
@@ -380,6 +399,7 @@ pub enum RouletteMood {
 impl RouletteMood {
     pub const ALL: &'static [RouletteMood] = &[
         RouletteMood::Any,
+        RouletteMood::PlayNext,
         RouletteMood::QuickSession,
         RouletteMood::StoryDeep,
         RouletteMood::UnplayedBacklog,
@@ -390,54 +410,23 @@ impl RouletteMood {
     pub fn label(self) -> &'static str {
         match self {
             RouletteMood::Any => "Anything",
-            RouletteMood::QuickSession => "Quick 15m",
-            RouletteMood::StoryDeep => "1-2h Session",
+            RouletteMood::PlayNext => "Play Next",
+            RouletteMood::QuickSession => "Quick (<10h)",
+            RouletteMood::StoryDeep => "Story Deep",
             RouletteMood::UnplayedBacklog => "Unplayed",
             RouletteMood::Favorites => "Favorites",
-            RouletteMood::BigDownloads => "Heavyweight (30GB+)",
+            RouletteMood::BigDownloads => "Dusty (20GB+)",
         }
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct RouletteState {
-    pub open: bool,
-    pub mood: RouletteMood,
-    pub spinning: bool,
-    pub spin_progress: f32,
-    pub spin_seed: u64,
-    pub last_tick_slot: usize,
-    pub picked_game_id: Option<String>,
-}
-
-impl Default for RouletteState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            mood: RouletteMood::Any,
-            spinning: false,
-            spin_progress: 1.0,
-            spin_seed: 1,
-            last_tick_slot: 0,
-            picked_game_id: None,
-        }
-    }
-}
-
-pub enum RouletteAction {
-    None,
-    Close,
-    TickAudio,
-    Launch(String),
-    Inspect(String),
-}
-
+#[cfg(test)]
 pub fn filter_roulette_pool(games: &[GameEntry], mood: RouletteMood) -> Vec<&GameEntry> {
     let pool: Vec<&GameEntry> = games
         .iter()
         .filter(|g| g.installed && !g.hidden)
         .filter(|g| match mood {
-            RouletteMood::Any => true,
+            RouletteMood::Any | RouletteMood::PlayNext => true,
             RouletteMood::QuickSession => {
                 g.size_bytes < 15 * 1024 * 1024 * 1024 || g.playtime_secs > 0
             }
@@ -450,214 +439,4 @@ pub fn filter_roulette_pool(games: &[GameEntry], mood: RouletteMood) -> Vec<&Gam
         })
         .collect();
     pool
-}
-
-pub fn render_roulette_modal(
-    ctx: &egui::Context,
-    state: &mut RouletteState,
-    games: &[GameEntry],
-    theme: &ThemeConfig,
-) -> RouletteAction {
-    let mut act = RouletteAction::None;
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        state.open = false;
-        return RouletteAction::Close;
-    }
-
-    let pool = filter_roulette_pool(games, state.mood);
-
-    // Advance spin animation with cubic ease-out
-    if state.spinning && !pool.is_empty() {
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.004, 0.05);
-        state.spin_progress = (state.spin_progress + dt * 0.72).min(1.0);
-        let eased = 1.0 - (1.0 - state.spin_progress).powi(3);
-        let total_steps = 22usize + (state.spin_seed as usize % 13);
-        let slot = ((eased * total_steps as f32) as usize + state.spin_seed as usize) % pool.len();
-        if slot != state.last_tick_slot {
-            state.last_tick_slot = slot;
-            act = RouletteAction::TickAudio;
-        }
-        state.picked_game_id = Some(pool[slot].id.clone());
-        if state.spin_progress >= 1.0 {
-            state.spinning = false;
-        } else {
-            ctx.request_repaint();
-        }
-    }
-
-    let mut keep_open = true;
-    egui::Window::new("What Should I Play? - Game Roulette")
-        .id(egui::Id::unique("olauncher_roulette_modal"))
-        .open(&mut keep_open)
-        .collapsible(false)
-        .resizable(false)
-        .fixed_size(Vec2::new(540.0, 340.0))
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-        .frame(
-            egui::Frame::new()
-                .fill(rgba(theme.surface, 0.96))
-                .stroke(Stroke::new(1.3, rgba(theme.accent, 0.65)))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(egui::Margin::same(18)),
-        )
-        .show(ctx, |ui| {
-            ui.label(
-                RichText::new("MOOD & TIME BUDGET")
-                    .font(mono_font(10.0))
-                    .color(rgb(theme.accent)),
-            );
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                for mood in RouletteMood::ALL {
-                    let selected = state.mood == *mood;
-                    if ui.selectable_label(selected, mood.label()).clicked() && state.mood != *mood
-                    {
-                        state.mood = *mood;
-                        state.spinning = false;
-                        state.spin_progress = 1.0;
-                        state.picked_game_id = None;
-                    }
-                }
-            });
-
-            ui.add_space(14.0);
-
-            let picked = state
-                .picked_game_id
-                .as_deref()
-                .and_then(|id| pool.iter().copied().find(|g| g.id == id))
-                .or_else(|| pool.first().copied());
-
-            egui::Frame::new()
-                .fill(rgba(theme.surface_elevated, 0.72))
-                .stroke(Stroke::new(
-                    1.2,
-                    rgba(
-                        if state.spinning {
-                            theme.accent_secondary
-                        } else {
-                            theme.accent
-                        },
-                        0.7,
-                    ),
-                ))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::same(16))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.vertical_centered(|ui| {
-                        if let Some(g) = picked {
-                            ui.label(
-                                RichText::new(if state.spinning {
-                                    "SPINNING..."
-                                } else {
-                                    "TONIGHT'S PICK"
-                                })
-                                .font(mono_font(10.0))
-                                .color(rgb(if state.spinning {
-                                    theme.accent_secondary
-                                } else {
-                                    theme.accent
-                                })),
-                            );
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new(&g.title)
-                                    .font(semi_font(22.0))
-                                    .color(rgb(theme.text)),
-                            );
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}  ·  {}  ·  {}  ·  {}",
-                                    g.source.label(),
-                                    g.format_playtime(),
-                                    g.format_size(),
-                                    g.drive
-                                ))
-                                .font(mono_font(10.5))
-                                .color(rgb(theme.text_muted)),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new(
-                                    "No installed games match this mood. Pick another mood.",
-                                )
-                                .font(body_font(13.0))
-                                .color(rgb(theme.text_muted)),
-                            );
-                        }
-                    });
-                });
-
-            ui.add_space(16.0);
-            ui.horizontal(|ui| {
-                let spin_btn = egui::Button::new(
-                    RichText::new(if state.spinning {
-                        "Spinning..."
-                    } else {
-                        "Spin Roulette"
-                    })
-                    .font(semi_font(13.0))
-                    .color(rgb(theme.bg)),
-                )
-                .fill(rgb(theme.accent))
-                .min_size(Vec2::new(148.0, 34.0));
-                if ui
-                    .add_enabled(!state.spinning && !pool.is_empty(), spin_btn)
-                    .clicked()
-                {
-                    state.spinning = true;
-                    state.spin_progress = 0.0;
-                    state.spin_seed = state
-                        .spin_seed
-                        .wrapping_mul(6364136223846793005)
-                        .wrapping_add(crate::storage::now_epoch() ^ 0x9E37_79B9);
-                    ctx.request_repaint();
-                }
-
-                if let Some(g) = picked
-                    && !state.spinning
-                {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Play Now").font(semi_font(13.0)))
-                                .min_size(Vec2::new(110.0, 34.0)),
-                        )
-                        .clicked()
-                    {
-                        act = RouletteAction::Launch(g.id.clone());
-                    }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("? Intel").font(body_font(12.0)))
-                                .min_size(Vec2::new(82.0, 34.0)),
-                        )
-                        .clicked()
-                    {
-                        act = RouletteAction::Inspect(g.id.clone());
-                    }
-                }
-            });
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!(
-                    "Pool size: {} {}",
-                    pool.len(),
-                    if pool.len() == 1 {
-                        "installed game"
-                    } else {
-                        "installed games"
-                    }
-                ))
-                .font(mono_font(9.5))
-                .color(rgb(theme.text_muted)),
-            );
-        });
-
-    if !keep_open {
-        state.open = false;
-        return RouletteAction::Close;
-    }
-    act
 }

@@ -47,7 +47,11 @@ pub fn scan_ubisoft(drives: &[DriveInfo]) -> (Vec<GameEntry>, Vec<PathBuf>) {
                     continue;
                 }
                 let dir_path = PathBuf::from(&dir);
-                if !dir_path.exists() || !seen.insert(install_id.clone()) {
+                if !dir_path.exists()
+                    || install_id.is_empty()
+                    || !install_id.chars().all(|c| c.is_ascii_digit())
+                    || !seen.insert(install_id.clone())
+                {
                     continue;
                 }
                 let title = dir_path

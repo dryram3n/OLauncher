@@ -1356,7 +1356,14 @@ fn v3_drive_radar_relocate_validation_and_theme_bundle() {
     assert_eq!(radar.dust_collectors[0].game_id, "g1");
 
     // Refuses relocating without install dir or protected roots
-    assert!(validate_relocate(&games[0], &drives[1]).is_err());
+    assert!(
+        validate_relocate(
+            &games[0],
+            &drives[1],
+            std::path::Path::new(r"C:\Users\alice\AppData\Roaming\OLauncher")
+        )
+        .is_err()
+    );
 
     // Roulette mood filters
     let favs = filter_roulette_pool(&games, RouletteMood::Favorites);
@@ -1557,4 +1564,152 @@ fn live_updater_release_api_smoke() {
         !parse_release_notes(&release.notes).is_empty(),
         "published release should include displayable patch notes"
     );
+}
+
+#[test]
+fn audit_security_and_boundary_regressions() {
+    use crate::achievements_sync::extract_vanity_or_id;
+    use crate::audio::{UiSound, synthesize_unit};
+    use crate::cleanup::{
+        is_safe_to_delete, is_valid_hkcu_uninstall_subkey, parse_uninstaller_command,
+    };
+    use crate::game_info::{
+        estimate_gpu_tier_opt, parse_ram_gb, parse_storage_gb, strip_html_to_text,
+    };
+    use crate::launcher::{
+        is_allowed_uri, quote_windows_arg, sanitize_shortcut_name, split_args, validate_aumid,
+    };
+    use crate::models::SoundProfile;
+    use crate::progression::{ProfileState, day_delta, record_daily_login};
+    use crate::relocate::rebase_path_ci;
+    use crate::scanner::drives::{drive_letter_of, is_excluded_drive};
+    use crate::scanner::xbox::attr_value;
+    use crate::storage::{read_json_with_backup, sanitize_filename};
+    use crate::updater::{parse_release_json, parse_sha256sums};
+    use std::path::Path;
+
+    // Cleanup path boundary, UNC, verbatim, and empty root guards
+    let ol = Path::new(r"C:\Users\alice\AppData\Roaming\OLauncher");
+    assert!(is_safe_to_delete(Path::new(r"E:\Games\Hades"), Path::new("")));
+    assert!(!is_safe_to_delete(Path::new(r"C:\Windows"), Path::new("")));
+    assert!(!is_safe_to_delete(Path::new(r"E:\Games\..\Windows\System32"), ol));
+    assert!(!is_safe_to_delete(Path::new(r"\\server\share\game"), ol));
+    assert!(!is_safe_to_delete(Path::new(r"\\?\C:\Windows"), ol));
+    assert!(!is_safe_to_delete(ol, ol));
+    assert!(is_safe_to_delete(&ol.join("artwork").join("a.png"), ol));
+    assert!(is_valid_hkcu_uninstall_subkey(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MyGame_is1"
+    ));
+    assert!(!is_valid_hkcu_uninstall_subkey(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\.."
+    ));
+    assert!(!is_valid_hkcu_uninstall_subkey("MyGame_is1"));
+    assert!(parse_uninstaller_command("").is_none());
+    let (uexe, uargs) =
+        parse_uninstaller_command(r#""C:\NonExistent\unins000.exe" /SILENT"#).unwrap();
+    assert_eq!(uexe, r"C:\NonExistent\unins000.exe");
+    assert_eq!(uargs, vec!["/SILENT"]);
+
+    // Case-insensitive component-aware relocate rebase
+    assert_eq!(
+        rebase_path_ci(
+            Path::new(r"c:\games\hades\Content\Hades.exe"),
+            Path::new(r"C:\Games\Hades"),
+            Path::new(r"E:\OLauncher\Hades"),
+        )
+        .as_deref(),
+        Some(Path::new(r"E:\OLauncher\Hades\Content\Hades.exe"))
+    );
+    assert!(
+        rebase_path_ci(
+            Path::new(r"C:\Games\Hades2\Hades2.exe"),
+            Path::new(r"C:\Games\Hades"),
+            Path::new(r"E:\OLauncher\Hades"),
+        )
+        .is_none()
+    );
+
+    // Launcher args, URI, AUMID, quoting, and shortcut name guards
+    assert_eq!(
+        split_args(r#"-a "" -b "say \"hi\"""#),
+        vec!["-a", "", "-b", r#"say "hi""#]
+    );
+    assert_eq!(quote_windows_arg(r"C:\foo bar\"), r#""C:\foo bar\\""#);
+    assert!(!is_allowed_uri(" steam://rungameid/10"));
+    assert!(!is_allowed_uri("steam://rungameid/10\n"));
+    assert!(!is_allowed_uri("steam://"));
+    assert!(is_allowed_uri("steam://rungameid/10"));
+    assert!(validate_aumid("Microsoft.HaloInfinite_8wekyb3d8bbwe!Game").is_ok());
+    assert!(validate_aumid("Evil!App;rm").is_err());
+    assert!(validate_aumid("a..b!c").is_err());
+    assert_eq!(sanitize_shortcut_name("CON. ."), "_CON");
+    assert_eq!(sanitize_shortcut_name("   "), "untitled");
+
+    // Updater BOM + binary marker + host allowlist
+    let h = "b".repeat(64);
+    assert_eq!(
+        parse_sha256sums(&format!("\u{feff}{h} *./olauncher.exe\r\n"), "olauncher.exe"),
+        Some(h.clone())
+    );
+    let evil_json = serde_json::json!({
+        "tag_name": "v9.9.9",
+        "draft": false,
+        "prerelease": false,
+        "assets": [{
+            "name": "olauncher.exe",
+            "browser_download_url": "https://evil.example/olauncher.exe",
+            "digest": format!("sha256:{h}")
+        }]
+    });
+    assert!(parse_release_json(&evil_json).is_err());
+
+    // Storage corrupt backup & deterministic punctuation sanitization
+    let td = tempdir().unwrap();
+    let bad = td.path().join("cfg.json");
+    fs::write(&bad, "{bad json").unwrap();
+    assert!(read_json_with_backup::<AppConfig>(&bad).is_none());
+    assert!(
+        fs::read_dir(td.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+    );
+    assert!(sanitize_filename("???").starts_with("item_"));
+
+    // Game info HTML, single-line storage TB parsing, GPU tier fallback
+    let txt = strip_html_to_text(
+        "OS: 64-bit, Memory: 16 GB RAM, Storage: 1.5 TB, Note: a < b &#8212; ok",
+    );
+    assert!(txt.contains("a < b"));
+    assert!(!txt.contains('\u{2014}'));
+    assert_eq!(parse_ram_gb(&txt), Some(16));
+    assert_eq!(parse_storage_gb(&txt), Some(1536));
+    assert_eq!(estimate_gpu_tier_opt("Voodoo 3 3000"), None);
+    assert!(estimate_gpu_tier_opt("RTX 4070").is_some());
+
+    // Vanity URL stripping, XML tag boundary, drive normalization, backward clock, wheel audio
+    assert_eq!(
+        extract_vanity_or_id("https://steamcommunity.com/id/cool_user/?tab=all#top"),
+        "cool_user"
+    );
+    assert_eq!(
+        attr_value(
+            r#"<ExecutableList Name="Wrong" /><Executable Name="Right.exe" />"#,
+            "<Executable",
+            "Name"
+        )
+        .as_deref(),
+        Some("Right.exe")
+    );
+    assert_eq!(drive_letter_of(Path::new(r"\\?\E:\Games")), "E:");
+    assert!(is_excluded_drive("D:", &["D".to_string()]));
+    let mut p = ProfileState::default();
+    record_daily_login(&mut p, "2026-06-10");
+    let (xp, streak, inc) = record_daily_login(&mut p, "2026-06-08");
+    assert_eq!((xp, streak, inc), (0, 1, false));
+    assert_eq!(day_delta("2026-06-10", "2026-06-08"), Some(-2));
+    for cue in [UiSound::WheelTick, UiSound::WheelWin] {
+        let pcm = synthesize_unit(cue, SoundProfile::Flat, 44100);
+        assert!(!pcm.is_empty() && pcm.iter().all(|s| s.is_finite()));
+    }
 }

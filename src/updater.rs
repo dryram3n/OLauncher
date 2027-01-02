@@ -276,7 +276,7 @@ pub fn parse_release_notes(notes: &str) -> Vec<ReleaseNoteBlock> {
         }
         let lower = line.to_ascii_lowercase();
         let footer = lower.trim_start_matches('*').trim_start();
-        if footer.starts_with("full changelog") || footer.starts_with("**full changelog**") {
+        if footer.starts_with("full changelog") {
             flush_note_paragraph(&mut pending, &mut blocks);
             continue;
         }
@@ -363,20 +363,40 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 pub fn parse_sha256sums(text: &str, filename: &str) -> Option<String> {
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else {
+    let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        let Some((hash, rest)) = trimmed.split_once(char::is_whitespace) else {
             continue;
         };
-        let Some(name) = parts.last() else {
-            continue;
-        };
-        let name = name.trim_start_matches('*');
+        let name = rest
+            .trim_start()
+            .trim_start_matches('*')
+            .trim_start_matches("./")
+            .trim_start_matches(".\\");
         if name.eq_ignore_ascii_case(filename) && is_sha256_hex(hash) {
             return Some(hash.to_ascii_lowercase());
         }
     }
     None
+}
+
+fn is_allowed_github_asset_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+    )
 }
 
 fn parse_asset_digest(digest: &str) -> Option<String> {
@@ -429,8 +449,8 @@ pub fn parse_release_json(val: &Value) -> Result<ReleaseInfo, String> {
                 .unwrap_or_default()
                 .to_string();
             if name.eq_ignore_ascii_case(UPDATE_ASSET) {
-                if !url.starts_with("https://") {
-                    return Err("Release asset URL is not HTTPS.".to_string());
+                if !is_allowed_github_asset_url(&url) {
+                    return Err("Release asset URL is not an allowed GitHub HTTPS host.".to_string());
                 }
                 exe_url = Some(url);
                 exe_size = asset.get("size").and_then(Value::as_u64);
@@ -438,7 +458,9 @@ pub fn parse_release_json(val: &Value) -> Result<ReleaseInfo, String> {
                     .get("digest")
                     .and_then(Value::as_str)
                     .and_then(parse_asset_digest);
-            } else if name.eq_ignore_ascii_case(CHECKSUMS_ASSET) && url.starts_with("https://") {
+            } else if name.eq_ignore_ascii_case(CHECKSUMS_ASSET)
+                && is_allowed_github_asset_url(&url)
+            {
                 checksum_url = Some(url);
             }
         }
@@ -543,7 +565,8 @@ fn same_path(a: &Path, b: &Path) -> bool {
         _ => {
             let sa = a.to_string_lossy().replace('/', "\\");
             let sb = b.to_string_lossy().replace('/', "\\");
-            sa.eq_ignore_ascii_case(&sb)
+            sa.trim_end_matches('\\')
+                .eq_ignore_ascii_case(sb.trim_end_matches('\\'))
         }
     }
 }
@@ -583,33 +606,49 @@ pub fn staged_exe_path(version: &Version) -> PathBuf {
     updates_dir().join(format!("olauncher-{version}.exe"))
 }
 
+const MAX_UPDATE_LOG_BYTES: u64 = 256 * 1024;
+static PART_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn append_update_log(line: &str) {
     let dir = updates_dir();
     let _ = fs::create_dir_all(&dir);
-    if let Ok(mut file) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("update.log"))
+    let log_path = dir.join("update.log");
+    if let Ok(meta) = fs::metadata(&log_path)
+        && meta.len() > MAX_UPDATE_LOG_BYTES
     {
+        let _ = fs::rename(&log_path, dir.join("update.log.old"));
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
         let _ = writeln!(file, "[{}] {line}", now_epoch());
     }
 }
 
-/// Remove leftover swap helpers and partial downloads from previous update attempts.
+/// Remove leftover swap helpers, partial downloads, old staged binaries, and stale `.bak` files.
 pub fn cleanup_stale_updater_files() {
     let dir = updates_dir();
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with("olauncher-updater-") && name.ends_with(".exe")
-            || name.ends_with(".part")
-        {
-            let _ = fs::remove_file(&path);
+    let current = Version::current();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_helper = name.starts_with("olauncher-updater-") && name.ends_with(".exe");
+            let is_part = name.ends_with(".part") || name.ends_with(".dlpart");
+            let is_old_staged = name
+                .strip_prefix("olauncher-")
+                .and_then(|s| s.strip_suffix(".exe"))
+                .and_then(Version::parse)
+                .is_some_and(|v| v <= current);
+            if is_helper || is_part || is_old_staged {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    if let Ok(exe) = current_exe() {
+        let bak = exe.with_extension("exe.bak");
+        if bak.is_file() {
+            let _ = fs::remove_file(&bak);
         }
     }
 }
@@ -632,8 +671,9 @@ pub fn download_and_verify(release: &ReleaseInfo) -> Result<StagedUpdate, String
         });
     }
 
+    let seq = PART_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(
-        "olauncher-{}-{}.part",
+        "olauncher-{}-{}-{seq}.part",
         release.version,
         std::process::id()
     ));
@@ -734,57 +774,89 @@ pub fn run_apply_update_helper(args: &[String]) -> Result<(), String> {
 }
 
 fn arg_value(args: &[String], name: &str) -> Option<String> {
-    args.windows(2)
-        .find(|pair| pair[0] == name)
-        .map(|pair| pair[1].clone())
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == name {
+            return args.get(i + 1).cloned();
+        }
+        // Skip flag value pairs so a value matching a flag name is never mistaken for a flag
+        if matches!(
+            args[i].as_str(),
+            "--staged" | "--target" | "--sha256" | "--parent-pid" | "--version"
+        ) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
-fn wait_for_process_exit(pid: u32, timeout: Duration) {
+fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
     #[cfg(windows)]
     unsafe {
-        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
         use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
         use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
 
         let handle = OpenProcess(SYNCHRONIZE, 0, pid);
-        if !handle.is_null() {
-            WaitForSingleObject(handle, timeout.as_millis() as u32);
-            CloseHandle(handle);
+        if handle.is_null() {
+            return true;
         }
+        let ms = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+        let rc = WaitForSingleObject(handle, ms);
+        CloseHandle(handle);
+        rc == WAIT_OBJECT_0
     }
     #[cfg(not(windows))]
     {
         let _ = (pid, timeout);
         thread::sleep(Duration::from_secs(2));
+        true
     }
 }
 
-fn move_with_retry(staged: &Path, target: &Path) -> Result<(), String> {
+fn remove_file_with_retry(path: &Path) -> Result<(), String> {
     let mut last_err = String::new();
-    for attempt in 0..40 {
-        match fs::rename(staged, target) {
+    for attempt in 0..20 {
+        match fs::remove_file(path) {
             Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => {
-                let cross_device = e.raw_os_error() == Some(17);
                 last_err = e.to_string();
-                if cross_device {
-                    break;
-                }
-                if attempt < 39 {
-                    thread::sleep(Duration::from_millis(250));
+                if attempt < 19 {
+                    thread::sleep(Duration::from_millis(150));
                 }
             }
         }
     }
-    // Fall back to copy + remove if rename cannot complete (for example across volumes).
-    fs::copy(staged, target)
-        .map_err(|e| format!("Failed replacing executable: {e} (rename: {last_err})"))?;
-    let _ = fs::remove_file(staged);
-    Ok(())
+    Err(last_err)
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> Result<(), String> {
+    let mut last_err = String::new();
+    for attempt in 0..30 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                if e.raw_os_error() == Some(17) {
+                    return Err(last_err);
+                }
+                if attempt < 29 {
+                    thread::sleep(Duration::from_millis(200));
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn spawn_updated(target: &Path) -> Result<(), String> {
     let mut cmd = Command::new(target);
+    if let Some(parent) = target.parent() {
+        cmd.current_dir(parent);
+    }
     cmd.arg("--updated")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -819,11 +891,32 @@ fn apply_update_helper_inner(args: &[String]) -> Result<(), String> {
     if !is_sha256_hex(&expected_sha) {
         return Err("Invalid expected SHA-256 value.".to_string());
     }
-    if !staged.is_file() {
-        return Err(format!("Staged update not found at {}.", staged.display()));
+    // Restrict update helper strictly to OLauncher's own staged updates & registered install location
+    let allowed_updates = updates_dir();
+    let staged_in_updates = staged
+        .parent()
+        .is_some_and(|p| same_path(p, &allowed_updates));
+    if !staged_in_updates || !staged.is_file() {
+        return Err(format!("Staged update path rejected: {}", staged.display()));
+    }
+    let target_name_ok = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(UPDATE_ASSET));
+    let target_dir_ok = target.parent().is_some_and(|p| {
+        registered_install_dir().is_some_and(|d| same_path(&d, p))
+            || default_install_dir().is_some_and(|d| same_path(&d, p))
+    });
+    if !target_name_ok || !target_dir_ok {
+        return Err(format!(
+            "Target executable path rejected: {}",
+            target.display()
+        ));
     }
 
-    wait_for_process_exit(parent_pid, Duration::from_secs(45));
+    if !wait_for_process_exit(parent_pid, Duration::from_secs(45)) {
+        return Err("Timed out waiting for OLauncher to exit before updating.".to_string());
+    }
 
     let actual = sha256_file(&staged)?;
     if !actual.eq_ignore_ascii_case(&expected_sha) {
@@ -836,25 +929,47 @@ fn apply_update_helper_inner(args: &[String]) -> Result<(), String> {
         .parent()
         .ok_or_else(|| "Target executable has no parent folder.".to_string())?;
     fs::create_dir_all(parent).map_err(|e| format!("Failed creating install folder: {e}"))?;
-    let backup = target.with_extension("exe.bak");
-    let _ = fs::remove_file(&backup);
-    let had_target = target.is_file();
-    if had_target {
-        fs::rename(&target, &backup)
-            .map_err(|e| format!("Failed backing up current executable: {e}"))?;
+
+    // Stage into target's own folder first (atomic same-volume swap, never partial overwrite)
+    let local_new = target.with_extension("exe.new");
+    let _ = remove_file_with_retry(&local_new);
+    if fs::rename(&staged, &local_new).is_err() {
+        fs::copy(&staged, &local_new)
+            .map_err(|e| format!("Failed copying staged update into install folder: {e}"))?;
+        if let Ok(f) = File::open(&local_new) {
+            let _ = f.sync_all();
+        }
+    }
+    let new_sha = sha256_file(&local_new)?;
+    if !new_sha.eq_ignore_ascii_case(&expected_sha) {
+        let _ = fs::remove_file(&local_new);
+        return Err("Local staged update failed integrity verification.".to_string());
     }
 
-    if let Err(e) = move_with_retry(&staged, &target) {
-        if had_target {
-            let _ = fs::rename(&backup, &target);
-        }
-        return Err(e);
+    let backup = target.with_extension("exe.bak");
+    if let Err(e) = remove_file_with_retry(&backup) {
+        let _ = fs::remove_file(&local_new);
+        return Err(format!("Failed clearing previous backup executable: {e}"));
     }
+    let had_target = target.is_file();
+    if had_target && let Err(e) = rename_with_retry(&target, &backup) {
+        let _ = fs::remove_file(&local_new);
+        return Err(format!("Failed backing up current executable: {e}"));
+    }
+
+    if let Err(e) = rename_with_retry(&local_new, &target) {
+        if had_target {
+            let _ = rename_with_retry(&backup, &target);
+        }
+        let _ = fs::remove_file(&local_new);
+        return Err(format!("Failed swapping updated executable into place: {e}"));
+    }
+    let _ = fs::remove_file(&staged);
 
     if relaunch && let Err(e) = spawn_updated(&target) {
-        let _ = fs::remove_file(&target);
+        let _ = remove_file_with_retry(&target);
         if had_target {
-            let _ = fs::rename(&backup, &target);
+            let _ = rename_with_retry(&backup, &target);
             let _ = spawn_updated(&target);
         }
         return Err(e);

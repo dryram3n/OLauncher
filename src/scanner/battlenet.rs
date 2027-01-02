@@ -87,13 +87,14 @@ pub fn scan_battlenet(drives: &[DriveInfo]) -> (Vec<GameEntry>, Vec<PathBuf>) {
                     .get_value::<String, _>("DisplayIcon")
                     .ok()
                     .map(|s| {
-                        s.trim_matches('"')
-                            .split(',')
+                        s.split(',')
                             .next()
                             .unwrap_or("")
+                            .trim()
+                            .trim_matches('"')
                             .to_string()
                     })
-                    .filter(|s| !s.is_empty() && PathBuf::from(s).exists());
+                    .filter(|s| !s.is_empty() && PathBuf::from(s).is_file());
 
                 let launch = if !code.is_empty() {
                     LaunchAction::Uri {

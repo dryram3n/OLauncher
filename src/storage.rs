@@ -51,7 +51,7 @@ impl StoragePaths {
     }
 
     pub fn load_profile(&self) -> crate::progression::ProfileState {
-        read_json(&self.profile_file).unwrap_or_default()
+        read_json_with_backup(&self.profile_file).unwrap_or_default()
     }
 
     pub fn save_profile(&self, profile: &crate::progression::ProfileState) -> Result<(), String> {
@@ -59,7 +59,7 @@ impl StoragePaths {
     }
 
     pub fn load_config(&self) -> AppConfig {
-        read_json(&self.config_file).unwrap_or_default()
+        read_json_with_backup(&self.config_file).unwrap_or_default()
     }
 
     pub fn save_config(&self, config: &AppConfig) -> Result<(), String> {
@@ -67,7 +67,7 @@ impl StoragePaths {
     }
 
     pub fn load_library(&self) -> LibraryData {
-        read_json(&self.library_file).unwrap_or_default()
+        read_json_with_backup(&self.library_file).unwrap_or_default()
     }
 
     pub fn save_library(&self, library: &LibraryData) -> Result<(), String> {
@@ -88,7 +88,10 @@ impl StoragePaths {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json")
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
                 && let Some(theme) = read_json::<ThemeConfig>(&path)
             {
                 let name = if !theme.preset_name.trim().is_empty() {
@@ -112,8 +115,8 @@ impl StoragePaths {
         };
         entries
             .flatten()
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_file()))
             .filter_map(|e| e.metadata().ok())
-            .filter(|m| m.is_file())
             .map(|m| m.len())
             .sum()
     }
@@ -125,7 +128,7 @@ impl StoragePaths {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() && fs::remove_file(&path).is_ok() {
+            if entry.file_type().is_ok_and(|ft| ft.is_file()) && fs::remove_file(&path).is_ok() {
                 removed += 1;
             }
         }
@@ -138,8 +141,32 @@ pub fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_str(&raw).ok()
 }
 
+/// Like `read_json`, but if the file exists and contains invalid JSON, backs it up to
+/// `*.corrupt.<epoch>.bak` before returning `None` so subsequent saves never silently destroy user data.
+pub fn read_json_with_backup<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return None,
+    };
+    match serde_json::from_str(&raw) {
+        Ok(val) => Some(val),
+        Err(_) => {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("data.json");
+            let backup = path.with_file_name(format!("{fname}.corrupt.{}.bak", now_epoch()));
+            let _ = fs::copy(path, backup);
+            None
+        }
+    }
+}
+
 pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).map_err(|e| format!("Failed creating dir: {e}"))?;
     }
     let json =
@@ -151,12 +178,17 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
         .and_then(|n| n.to_str())
         .unwrap_or("data.json");
     let tmp = path.with_file_name(format!(".{fname}.{pid}.{seq}.tmp"));
-    {
+    let write_res = (|| -> Result<(), String> {
         let mut f = File::create(&tmp).map_err(|e| format!("Failed creating temp file: {e}"))?;
         f.write_all(json.as_bytes())
             .map_err(|e| format!("Failed writing temp file: {e}"))?;
         f.sync_all()
             .map_err(|e| format!("Failed syncing temp file: {e}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
     // Retry transient Windows AV / indexer / OneDrive locks briefly before failing.
     let mut last_err = None;
@@ -213,7 +245,7 @@ pub fn sanitize_filename(name: &str) -> String {
         trimmed.truncate(80);
         trimmed = trimmed.trim_end_matches(['.', '_']).to_string();
     }
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().all(|c| c == '_' || c == '-') {
         return if name.trim().is_empty() {
             "untitled".to_string()
         } else {

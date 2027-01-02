@@ -47,10 +47,19 @@ struct UninstallApp {
     page: Page,
     icon: egui::TextureHandle,
     rx: Option<Receiver<Msg>>,
+    pending_self_delete: Option<InstallTarget>,
     progress_target: f32,
     progress_shown: f32,
     status: String,
     last_tick: Instant,
+}
+
+impl Drop for UninstallApp {
+    fn drop(&mut self) {
+        if let Some(target) = self.pending_self_delete.take() {
+            let _ = spawn_self_delete_helper(&target);
+        }
+    }
 }
 
 impl UninstallApp {
@@ -69,6 +78,7 @@ impl UninstallApp {
             page,
             icon: kit::install_icon(&cc.egui_ctx),
             rx: None,
+            pending_self_delete: None,
             progress_target: 0.0,
             progress_shown: 0.0,
             status: "Preparing...".to_string(),
@@ -95,7 +105,7 @@ impl UninstallApp {
                 let _ = sender.send(Msg::Step(fraction, status.to_string()));
                 ctx.request_repaint();
             };
-            let result = perform_cleanup(&target, purge, Some(std::process::id()), &progress);
+            let result = perform_cleanup(&target, purge, Some(std::process::id()), false, &progress);
             let _ = tx.send(Msg::Done(result));
             ctx.request_repaint();
         });
@@ -103,14 +113,23 @@ impl UninstallApp {
 
     fn poll(&mut self) {
         let mut finished: Option<Result<Summary, String>> = None;
+        let mut disconnected = false;
         if let Some(rx) = &self.rx {
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    Msg::Step(fraction, status) => {
+            loop {
+                match rx.try_recv() {
+                    Ok(Msg::Step(fraction, status)) => {
                         self.progress_target = fraction;
                         self.status = status;
                     }
-                    Msg::Done(result) => finished = Some(result),
+                    Ok(Msg::Done(result)) => {
+                        finished = Some(result);
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
         }
@@ -120,10 +139,20 @@ impl UninstallApp {
                 Ok(summary) => {
                     self.progress_target = 1.0;
                     self.progress_shown = 1.0;
+                    // Defer spawning the self-delete helper until the window actually closes
+                    // so leaving the Done screen open >30s never orphans olauncher.exe.
+                    if let Ok(target) = self.target.clone() {
+                        self.pending_self_delete = Some(target);
+                    }
                     self.page = Page::Done(summary);
                 }
                 Err(e) => self.page = Page::Blocked(e),
             }
+        } else if disconnected {
+            self.rx = None;
+            self.page = Page::Blocked(
+                "The uninstall worker stopped unexpectedly. Please try again.".to_string(),
+            );
         }
     }
 }
@@ -357,10 +386,12 @@ impl UninstallApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             if kit::button(ui, "Open install folder", kit::ButtonKind::Ghost, true).clicked() {
-                if let Ok(target) = &self.target {
-                    let _ = open::that(&target.dir);
-                } else {
-                    let _ = open::that(core::default_install_dir());
+                let dir = match &self.target {
+                    Ok(target) => target.dir.clone(),
+                    Err(_) => core::default_install_dir(),
+                };
+                if dir.is_dir() {
+                    let _ = open::that(&dir);
                 }
             }
         });
@@ -385,6 +416,10 @@ fn resolve_target() -> Result<InstallTarget, String> {
         .parent()
         .ok_or_else(|| "Could not determine the install folder.".to_string())?
         .to_path_buf();
+
+    if core::is_drive_root(&dir) {
+        return Err("Refused to uninstall from a drive root folder.".to_string());
+    }
 
     let info = core::read_registry_info();
     let registered = info
@@ -411,10 +446,13 @@ fn perform_cleanup(
     target: &InstallTarget,
     purge: bool,
     skip_pid: Option<u32>,
+    spawn_helper_now: bool,
     progress: &dyn Fn(f32, &str),
 ) -> Result<Summary, String> {
     progress(0.08, "Closing running OLauncher...");
-    let _ = core::stop_running_olauncher(&target.dir, skip_pid);
+    if let Err(e) = core::stop_running_olauncher(&target.dir, skip_pid) {
+        return Err(format!("Could not stop running OLauncher instance: {e}"));
+    }
 
     progress(0.26, "Removing shortcuts...");
     let removed_shortcuts = core::remove_shortcuts_for_exe(&target.exe);
@@ -433,26 +471,31 @@ fn perform_cleanup(
 
     if purge {
         progress(0.84, "Deleting settings, library, and artwork...");
+        // Rust's fs::remove_dir_all does not traverse Windows junctions/symlinks.
         core::remove_user_data()?;
     }
 
-    progress(0.94, "Finishing up...");
-    spawn_self_delete_helper(target, purge)?;
+    if spawn_helper_now {
+        progress(0.94, "Finishing up...");
+        spawn_self_delete_helper(target)?;
+    }
     Ok(Summary {
         removed_shortcuts,
         purged: purge,
     })
 }
 
-fn spawn_self_delete_helper(target: &InstallTarget, purge: bool) -> Result<(), String> {
-    let appdata = core::user_data_dir()
-        .map(|p| core::clean_path_string(&p))
-        .unwrap_or_default();
+fn spawn_self_delete_helper(target: &InstallTarget) -> Result<(), String> {
+    // Removed PowerShell 5.1 Remove-Item -Recurse on OL_APPDATA (symlink escape risk).
+    // User data is already purged by Rust's symlink-safe remove_user_data().
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue';
 $procId = [int]$env:OL_PID;
+$expectedExe = $env:OL_EXE;
 for ($i = 0; $i -lt 120; $i++) {
-  if (-not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { break }
+  $p = Get-Process -Id $procId -ErrorAction SilentlyContinue;
+  if (-not $p) { break }
+  if ($p.Path -and ($p.Path -ine $expectedExe)) { break }
   Start-Sleep -Milliseconds 250;
 }
 Start-Sleep -Milliseconds 250;
@@ -469,34 +512,28 @@ for ($i = 0; $i -lt 40; $i++) {
   if (-not $left) { break }
   Start-Sleep -Milliseconds 150;
 }
-if ($env:OL_PURGE -eq '1' -and $env:OL_APPDATA -ne '') {
-  for ($i = 0; $i -lt 20; $i++) {
-    if (-not (Test-Path -LiteralPath $env:OL_APPDATA)) { break }
-    try { Remove-Item -LiteralPath $env:OL_APPDATA -Recurse -Force -ErrorAction Stop } catch { Start-Sleep -Milliseconds 150 }
-  }
-}
 if (Test-Path -LiteralPath $dir) {
   $remaining = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction SilentlyContinue);
   if ($remaining.Count -eq 0) { Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue }
 }
 "#;
-    let mut cmd = Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-WindowStyle",
-        "Hidden",
-        "-Command",
-        script,
-    ])
-    .env("OL_PID", std::process::id().to_string())
-    .env("OL_EXE", core::clean_path_string(&target.exe))
-    .env("OL_DIR", core::clean_path_string(&target.dir))
-    .env("OL_PURGE", if purge { "1" } else { "0" })
-    .env("OL_APPDATA", appdata)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    let ps = crate::launcher::powershell_exe();
+    let mut cmd = Command::new(ps);
+    cmd.current_dir(std::env::temp_dir())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .env("OL_PID", std::process::id().to_string())
+        .env("OL_EXE", core::clean_path_string(&target.exe))
+        .env("OL_DIR", core::clean_path_string(&target.dir))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -511,7 +548,7 @@ if (Test-Path -LiteralPath $dir) {
 /// the current process still needs to exit before the helper removes `olauncher.exe`.
 pub fn uninstall_silent(purge: bool) -> Result<(), String> {
     let target = resolve_target()?;
-    let _ = perform_cleanup(&target, purge, Some(std::process::id()), &|_, _| {})?;
+    let _ = perform_cleanup(&target, purge, Some(std::process::id()), true, &|_, _| {})?;
     Ok(())
 }
 

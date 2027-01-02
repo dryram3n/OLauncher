@@ -16,6 +16,7 @@ pub struct ImmersiveActions {
     pub open_detail: Option<String>,
     pub open_info: Option<String>,
     pub open_profile: bool,
+    pub toggle_overlay: bool,
     pub open_settings: bool,
     pub start_scan: bool,
     pub quit_app: bool,
@@ -309,15 +310,45 @@ pub fn render_immersive_view(
             let info_y = action_y - 68.0;
             let title_clip = ui.painter().with_clip_rect(Rect::from_center_size(
                 Pos2::new(full.center().x, info_y),
-                Vec2::new((full.width() - 80.0).max(200.0), 42.0),
+                Vec2::new((full.width() - 80.0).max(200.0), 54.0),
             ));
-            title_clip.text(
-                Pos2::new(full.center().x, info_y),
-                Align2::CENTER_CENTER,
-                &focused_game.title,
-                semi_font((base_w * 0.14).clamp(20.0, 34.0)),
-                rgb(theme.text),
-            );
+            let drew_logo = if let Some(logo_tex) = art.get_logo(focused_game) {
+                let sz = logo_tex.resolution_vec2();
+                if sz.x > 1.0 && sz.y > 1.0 {
+                    let max_h = 46.0;
+                    let max_w = (full.width() * 0.34).clamp(180.0, 380.0);
+                    let scale = (max_h / sz.y).min(max_w / sz.x);
+                    let logo_rect = Rect::from_center_size(
+                        Pos2::new(full.center().x, info_y - 4.0),
+                        Vec2::new(sz.x * scale, sz.y * scale),
+                    );
+                    title_clip.rect_filled(
+                        logo_rect.expand2(Vec2::new(18.0, 6.0)),
+                        CornerRadius::same(12),
+                        rgba(theme.bg, 0.42),
+                    );
+                    title_clip.image(
+                        logo_tex.id(),
+                        logo_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !drew_logo {
+                title_clip.text(
+                    Pos2::new(full.center().x, info_y),
+                    Align2::CENTER_CENTER,
+                    &focused_game.title,
+                    semi_font((base_w * 0.14).clamp(20.0, 34.0)),
+                    rgb(theme.text),
+                );
+            }
             let meta = format!(
                 "{}  ·  {}  ·  {}  ·  {}",
                 focused_game.source.label(),
@@ -431,11 +462,36 @@ pub fn render_immersive_view(
                     .inner_margin(egui::Margin::same(18)),
             )
             .show(&ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("imm_quick_menu_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
                 ui.label(
                     RichText::new("QUICK MENU")
                         .font(mono_font(11.0))
                         .color(rgb(theme.accent)),
                 );
+                ui.add_space(10.0);
+
+                ui.label(
+                    RichText::new("Library Filter")
+                        .font(body_font(11.5))
+                        .color(rgb(theme.text_muted)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (label, tab) in [
+                        ("All", LibraryViewTab::All),
+                        ("Favorites", LibraryViewTab::Favorites),
+                        ("Pinned", LibraryViewTab::Pinned),
+                        ("Recent", LibraryViewTab::Recent),
+                    ] {
+                        if pill_button(ui, label, *active_tab == tab, &theme, None).clicked() {
+                            *active_tab = tab;
+                            *focus_idx = 0;
+                            *scroll_pos = 0.0;
+                        }
+                    }
+                });
                 ui.add_space(10.0);
 
                 ui.label(
@@ -517,6 +573,10 @@ pub fn render_immersive_view(
                     act.start_scan = true;
                     *quick_menu_open = false;
                 }
+                if ui.button("Toggle Overlay HUD").clicked() {
+                    act.toggle_overlay = true;
+                    *quick_menu_open = false;
+                }
                 if ui.button("Open Profile & Achievements").clicked() {
                     act.open_profile = true;
                     act.exit_immersive = true;
@@ -538,6 +598,7 @@ pub fn render_immersive_view(
                 {
                     act.quit_app = true;
                 }
+                });
             });
     }
 

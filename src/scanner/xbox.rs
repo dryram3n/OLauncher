@@ -42,32 +42,62 @@ pub(crate) fn attr_value(xml: &str, tag_start_needle: &str, attr_name: &str) -> 
     }
     cleaned.push_str(rest_xml);
 
-    let tag_pos = cleaned.find(tag_start_needle)?;
-    let rest = &cleaned[tag_pos..];
-    let tag_end = rest.find('>')?;
-    let tag_text = &rest[..tag_end];
+    // Search with strict tag-name boundary so "<Executable" never matches "<ExecutableList>"
+    let mut search_from = 0usize;
     let dq = format!("{attr_name}=\"");
     let sq = format!("{attr_name}='");
-    let (val_start, quote_ch) = if let Some(p) = tag_text.find(&dq) {
-        (p + dq.len(), '"')
-    } else {
-        let p = tag_text.find(&sq)?;
-        (p + sq.len(), '\'')
-    };
-    let val_end = tag_text[val_start..].find(quote_ch)? + val_start;
-    let val = tag_text[val_start..val_end].trim();
-    if val.is_empty() {
-        None
-    } else {
-        Some(
-            val.replace("&amp;", "&")
-                .replace("&apos;", "'")
-                .replace("&#39;", "'")
-                .replace("&quot;", "\"")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">"),
-        )
+    while let Some(rel) = cleaned[search_from..].find(tag_start_needle) {
+        let tag_pos = search_from + rel;
+        let after_tag = tag_pos + tag_start_needle.len();
+        let next_b = cleaned.as_bytes().get(after_tag).copied();
+        let is_boundary = matches!(
+            next_b,
+            Some(b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
+        );
+        if !is_boundary {
+            search_from = after_tag;
+            continue;
+        }
+        let rest = &cleaned[tag_pos..];
+        let Some(tag_end) = rest.find('>') else {
+            break;
+        };
+        let tag_text = &rest[..tag_end];
+        let find_attr = |needle: &str| -> Option<usize> {
+            let mut off = 0usize;
+            while let Some(ar) = tag_text[off..].find(needle) {
+                let p = off + ar;
+                let prev = p.checked_sub(1).and_then(|idx| tag_text.as_bytes().get(idx)).copied();
+                if matches!(prev, Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                    return Some(p + needle.len());
+                }
+                off = p + 1;
+            }
+            None
+        };
+        let found = if let Some(start) = find_attr(&dq) {
+            Some((start, '"'))
+        } else {
+            find_attr(&sq).map(|start| (start, '\''))
+        };
+        if let Some((val_start, quote_ch)) = found
+            && let Some(end_rel) = tag_text[val_start..].find(quote_ch)
+        {
+            let val = tag_text[val_start..val_start + end_rel].trim();
+            if !val.is_empty() {
+                return Some(
+                    val.replace("&amp;", "&")
+                        .replace("&apos;", "'")
+                        .replace("&#39;", "'")
+                        .replace("&quot;", "\"")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">"),
+                );
+            }
+        }
+        search_from = tag_pos + tag_end + 1;
     }
+    None
 }
 
 fn load_appx_pfn_map() -> HashMap<String, String> {

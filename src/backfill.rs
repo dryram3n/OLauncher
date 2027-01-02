@@ -77,11 +77,13 @@ pub fn start_backfill_job(
     thread::spawn(move || {
         let total = missing.len();
         let mut updated = 0usize;
+        let mut done_count = 0usize;
 
         for (idx, g) in missing.iter().enumerate() {
             if cancel_cl.load(Ordering::Relaxed) {
                 break;
             }
+            done_count = idx + 1;
             let _ = tx.send(BackfillMsg::Progress(BackfillProgress {
                 done: idx,
                 total,
@@ -194,11 +196,13 @@ pub fn start_backfill_job(
                 matched_steam_appid: matched_appid,
             }));
 
-            thread::sleep(Duration::from_millis(160));
+            if !cancel_cl.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(160));
+            }
         }
 
         let _ = tx.send(BackfillMsg::Progress(BackfillProgress {
-            done: total,
+            done: done_count,
             total,
             updated,
             current_title: String::new(),
@@ -224,8 +228,15 @@ pub fn search_steam_appid(title: &str) -> Option<String> {
     let target_norm = normalize_title(title);
     let mut best: Option<(f32, String)> = None;
     for item in items.iter().take(6) {
+        if let Some(kind) = item.get("type").and_then(|v| v.as_str())
+            && !kind.eq_ignore_ascii_case("app")
+        {
+            continue;
+        }
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let id = item.get("id").and_then(|v| v.as_u64())?;
+        let Some(id) = item.get("id").and_then(|v| v.as_u64()) else {
+            continue;
+        };
         let sim = title_similarity(&target_norm, &normalize_title(name));
         if sim >= 0.72 && best.as_ref().is_none_or(|(b, _)| sim > *b) {
             best = Some((sim, id.to_string()));

@@ -201,6 +201,11 @@ pub fn run_full_scan(
         discovered.extend(g);
     }
 
+    // Enforce excluded_drives across ALL scanners (including registry/ProgramData/AppData sources)
+    discovered.retain(|g| {
+        g.drive.is_empty() || !drives::is_excluded_drive(&g.drive, &cfg.excluded_drives)
+    });
+
     emit(
         "Merging library",
         "Deduplicating and preserving metadata",

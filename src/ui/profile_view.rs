@@ -1,11 +1,15 @@
-use crate::models::{AppConfig, CursorShape, ParticleStyle, ShaderStyle, ThemeConfig};
+use crate::journal::SessionJournal;
+use crate::models::{AppConfig, CursorShape, GameEntry, ParticleStyle, ShaderStyle, ThemeConfig};
 use crate::progression::{
     AchCategory, BadgeTier, EVOLVING_BADGES, EvalSnapshot, PROFILE_TITLES, ProfileState,
     achievement_catalog, cursor_requirement, font_requirement, level_from_xp, particle_requirement,
     shader_requirement, theme_requirement,
 };
 use crate::theme::{FONT_CATALOG, all_unlockable_presets, mix_rgb, rgb, rgba};
+use crate::ui::blender_assets::{BlenderAssets, BlenderSprite, draw_sprite_rect};
 use crate::ui::components::{body_font, mono_font, pill_button, semi_font};
+use crate::ui::rewind_view::{RewindAction, RewindSummary, render_rewind_view};
+use crate::ui::settings_view::SettingsTab;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
@@ -17,6 +21,8 @@ pub enum ProfileTab {
     Achievements,
     Combined,
     Unlocks,
+    Journal,
+    Rewind,
 }
 
 impl ProfileTab {
@@ -26,6 +32,8 @@ impl ProfileTab {
         ProfileTab::Achievements,
         ProfileTab::Combined,
         ProfileTab::Unlocks,
+        ProfileTab::Journal,
+        ProfileTab::Rewind,
     ];
 
     pub fn label(self) -> &'static str {
@@ -35,6 +43,8 @@ impl ProfileTab {
             ProfileTab::Achievements => "Built-in",
             ProfileTab::Combined => "Combined Launchers",
             ProfileTab::Unlocks => "Unlockables",
+            ProfileTab::Journal => "Journal",
+            ProfileTab::Rewind => "Rewind",
         }
     }
 }
@@ -53,6 +63,10 @@ pub struct ProfileActions {
     pub sync_achievements: bool,
     pub export_card: bool,
     pub open_settings_tab: bool,
+    pub open_customize_tab: Option<SettingsTab>,
+    pub export_journal_csv: bool,
+    pub export_journal_json: bool,
+    pub export_rewind: Option<RewindSummary>,
     pub sound_toggle: bool,
     pub sound_filter: bool,
 }
@@ -64,10 +78,14 @@ pub fn render_profile_view(
     profile: &mut ProfileState,
     snap: &EvalSnapshot,
     config: &AppConfig,
+    games: &[GameEntry],
+    journal: &SessionJournal,
+    blender: &mut BlenderAssets,
     is_syncing: bool,
     ach_search: &mut String,
     ach_status: &mut AchFilterStatus,
     ach_cat: &mut Option<AchCategory>,
+    ach_page: &mut usize,
 ) -> ProfileActions {
     let mut act = ProfileActions::default();
     let theme = &config.theme;
@@ -175,7 +193,7 @@ pub fn render_profile_view(
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
                             for def in EVOLVING_BADGES.iter().filter(|b| profile.pinned_badges.iter().any(|p| p == b.id)) {
-                                draw_evolving_badge_card(ui, def, snap, true, 186.0, theme);
+                                draw_evolving_badge_card(ui, def, snap, true, 186.0, blender, theme);
                             }
                         });
                     });
@@ -207,7 +225,7 @@ pub fn render_profile_view(
                         let grid_h = 7.0 * (cell_sz + gap);
                         let (rect, _) = ui.allocate_exact_size(Vec2::new(grid_w, grid_h), Sense::hover());
                         let painter = ui.painter();
-                        for (idx, (_ymd, mins)) in cells.iter().enumerate() {
+                        for (idx, (ymd, mins)) in cells.iter().enumerate() {
                             let week = idx / 7;
                             let dow = idx % 7;
                             let x = rect.left() + (week as f32) * (cell_sz + gap);
@@ -225,7 +243,34 @@ pub fn render_profile_view(
                                 rgb(theme.accent)
                             };
                             painter.rect_filled(c_rect, CornerRadius::same(2), fill);
+                            let c_resp = ui.interact(
+                                c_rect,
+                                egui::Id::unique("hm_cell").with(idx),
+                                Sense::hover(),
+                            );
+                            if c_resp.hovered() {
+                                let tip = if *mins > 0 {
+                                    format!("{ymd}: {mins}m played")
+                                } else {
+                                    format!("{ymd}: No play logged")
+                                };
+                                c_resp.on_hover_text(tip);
+                            }
                         }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Less").font(mono_font(9.0)).color(rgb(theme.text_muted)));
+                            for alpha in [0.18f32, 0.30, 0.58, 0.82, 1.0] {
+                                let (lr, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                let col = if alpha < 0.25 {
+                                    rgba(theme.surface_elevated, 0.65)
+                                } else {
+                                    rgba(theme.accent, alpha)
+                                };
+                                ui.painter().rect_filled(lr, CornerRadius::same(2), col);
+                            }
+                            ui.label(RichText::new("More").font(mono_font(9.0)).color(rgb(theme.text_muted)));
+                        });
                     });
 
                     // Recent Play Sessions Timeline
@@ -333,7 +378,7 @@ pub fn render_profile_view(
                             ui.spacing_mut().item_spacing = Vec2::new(12.0, 12.0);
                             for def in EVOLVING_BADGES {
                                 let pinned = profile.pinned_badges.iter().any(|p| p == def.id);
-                                let resp = draw_evolving_badge_card(ui, def, snap, pinned, 210.0, theme);
+                                let resp = draw_evolving_badge_card(ui, def, snap, pinned, 210.0, blender, theme);
                                 if resp.clicked() {
                                     if pinned {
                                         profile.pinned_badges.retain(|p| p != def.id);
@@ -410,7 +455,13 @@ pub fn render_profile_view(
                             })
                             .collect();
 
-                        for def in filtered.iter().take(120) {
+                        let page_size = 40usize;
+                        let total_pages = filtered.len().div_ceil(page_size).max(1);
+                        *ach_page = (*ach_page).min(total_pages - 1);
+                        let start = *ach_page * page_size;
+                        let end = (start + page_size).min(filtered.len());
+
+                        for def in &filtered[start..end] {
                             let is_un = profile.unlocked_achievements.contains_key(&def.id);
                             let val = snap.metric(def.metric);
                             let prog = (val as f32 / def.target.max(1) as f32).clamp(0.0, 1.0);
@@ -438,8 +489,21 @@ pub fn render_profile_view(
                                 });
                             ui.add_space(4.0);
                         }
-                        if filtered.len() > 120 {
-                            ui.label(RichText::new(format!("Showing first 120 of {} matches. Narrow with search or category.", filtered.len())).font(body_font(11.0)).color(rgb(theme.text_muted)));
+                        if total_pages > 1 {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(*ach_page > 0, egui::Button::new("Prev")).clicked() {
+                                    *ach_page = ach_page.saturating_sub(1);
+                                }
+                                ui.label(
+                                    RichText::new(format!("Page {} / {} ({} matches)", *ach_page + 1, total_pages, filtered.len()))
+                                        .font(mono_font(10.5))
+                                        .color(rgb(theme.text_muted)),
+                                );
+                                if ui.add_enabled(*ach_page + 1 < total_pages, egui::Button::new("Next")).clicked() {
+                                    *ach_page += 1;
+                                }
+                            });
                         }
                     });
                 }
@@ -519,7 +583,9 @@ pub fn render_profile_view(
                             for (t, _, _, _) in all_unlockable_presets() {
                                 let req = theme_requirement(&t.preset_name);
                                 let ok = req.is_met(lvl.level, profile.best_streak, snap.builtin_unlocked as usize);
-                                unlock_chip(ui, &t.preset_name, &req.label(), ok, t.accent, theme);
+                                if unlock_chip(ui, &t.preset_name, &req.label(), ok, t.accent, theme).clicked() && ok {
+                                    act.open_customize_tab = Some(SettingsTab::Theme);
+                                }
                             }
                         });
                         ui.add_space(12.0);
@@ -529,7 +595,9 @@ pub fn render_profile_view(
                             for f in FONT_CATALOG.iter().filter(|f| f.unlock_level > 1) {
                                 let req = font_requirement(f.id);
                                 let ok = req.is_met(lvl.level, profile.best_streak, snap.builtin_unlocked as usize);
-                                unlock_chip(ui, f.label, &req.label(), ok, theme.accent_secondary, theme);
+                                if unlock_chip(ui, f.label, &req.label(), ok, theme.accent_secondary, theme).clicked() && ok {
+                                    act.open_customize_tab = Some(SettingsTab::Layout);
+                                }
                             }
                         });
                         ui.add_space(12.0);
@@ -539,22 +607,108 @@ pub fn render_profile_view(
                             for s in [ShaderStyle::VoidPulse, ShaderStyle::PrismWave, ShaderStyle::SignalLines] {
                                 let req = shader_requirement(s);
                                 let ok = req.is_met(lvl.level, profile.best_streak, snap.builtin_unlocked as usize);
-                                unlock_chip(ui, s.label(), &req.label(), ok, theme.accent, theme);
+                                if unlock_chip(ui, s.label(), &req.label(), ok, theme.accent, theme).clicked() && ok {
+                                    act.open_customize_tab = Some(SettingsTab::Effects);
+                                }
                             }
                             for p in [ParticleStyle::Snow, ParticleStyle::Sparks, ParticleStyle::Orbs] {
                                 let req = particle_requirement(p);
                                 let ok = req.is_met(lvl.level, profile.best_streak, snap.builtin_unlocked as usize);
-                                unlock_chip(ui, p.label(), &req.label(), ok, theme.accent_secondary, theme);
+                                if unlock_chip(ui, p.label(), &req.label(), ok, theme.accent_secondary, theme).clicked() && ok {
+                                    act.open_customize_tab = Some(SettingsTab::Effects);
+                                }
                             }
                             for c in [CursorShape::CrosshairNova, CursorShape::Hexagon, CursorShape::Orb] {
                                 let req = cursor_requirement(c);
                                 let ok = req.is_met(lvl.level, profile.best_streak, snap.builtin_unlocked as usize);
-                                unlock_chip(ui, c.label(), &req.label(), ok, [246, 198, 86], theme);
+                                if unlock_chip(ui, c.label(), &req.label(), ok, [246, 198, 86], theme).clicked() && ok {
+                                    act.open_customize_tab = Some(SettingsTab::Cursor);
+                                }
                             }
                         });
                         ui.add_space(10.0);
-                        ui.label(RichText::new("Apply unlocked rewards anytime inside Customize (Theme, Effects, Cursor, and General tabs).").font(body_font(11.0)).color(rgb(theme.text_muted)));
+                        ui.label(RichText::new("Click any unlocked reward to jump directly to its Customize Studio tab.").font(body_font(11.0)).color(rgb(theme.text_muted)));
                     });
+                }
+
+                ProfileTab::Journal => {
+                    card_frame.show(ui, |ui| {
+                        ui.set_min_width(panel_w - 38.0);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new("PLAY SESSION JOURNAL & ANALYTICS").font(mono_font(10.5)).color(rgb(theme.accent)));
+                                ui.label(RichText::new(format!("{} sessions logged · {:.1} total hours (paths & SteamIDs excluded from exports)", journal.entries.len(), journal.total_hours())).font(body_font(11.2)).color(rgb(theme.text_muted)));
+                            });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Export JSON").clicked() {
+                                    act.export_journal_json = true;
+                                }
+                                if ui.button("Export CSV").clicked() {
+                                    act.export_journal_csv = true;
+                                }
+                            });
+                        });
+                        ui.add_space(12.0);
+                        ui.columns(2, |cols| {
+                            cols[0].label(RichText::new("WEEKLY PLAYTIME (LAST 8 WEEKS)").font(mono_font(9.5)).color(rgb(theme.accent)));
+                            cols[0].add_space(6.0);
+                            let weeks = journal.weekly_totals_secs(crate::storage::now_epoch(), 8);
+                            let max_w = weeks.iter().copied().max().unwrap_or(1).max(1) as f32;
+                            let (wr, _) = cols[0].allocate_exact_size(Vec2::new(cols[0].available_width(), 92.0), Sense::hover());
+                            let bar_w = (wr.width() / 8.0 - 6.0).max(8.0);
+                            for (i, secs) in weeks.iter().enumerate() {
+                                let frac = (*secs as f32 / max_w).clamp(0.0, 1.0);
+                                let bh = (wr.height() - 18.0) * frac;
+                                let bx = wr.left() + (i as f32) * (wr.width() / 8.0) + 3.0;
+                                let br = Rect::from_min_max(Pos2::new(bx, wr.bottom() - 16.0 - bh.max(2.0)), Pos2::new(bx + bar_w, wr.bottom() - 16.0));
+                                cols[0].painter().rect_filled(br, CornerRadius::same(3), if *secs > 0 { rgb(theme.accent) } else { rgba(theme.surface_elevated, 0.5) });
+                                cols[0].painter().text(Pos2::new(br.center().x, wr.bottom() - 7.0), Align2::CENTER_CENTER, format!("W{}", i + 1), mono_font(8.5), rgb(theme.text_muted));
+                            }
+
+                            cols[1].label(RichText::new("DAY OF WEEK BREAKDOWN").font(mono_font(9.5)).color(rgb(theme.accent_secondary)));
+                            cols[1].add_space(6.0);
+                            let dow = journal.weekday_breakdown_secs();
+                            let labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+                            let max_d = dow.iter().copied().max().unwrap_or(1).max(1) as f32;
+                            let (dr, _) = cols[1].allocate_exact_size(Vec2::new(cols[1].available_width(), 92.0), Sense::hover());
+                            let dbw = (dr.width() / 7.0 - 6.0).max(8.0);
+                            for (i, secs) in dow.iter().enumerate() {
+                                let frac = (*secs as f32 / max_d).clamp(0.0, 1.0);
+                                let bh = (dr.height() - 18.0) * frac;
+                                let bx = dr.left() + (i as f32) * (dr.width() / 7.0) + 3.0;
+                                let br = Rect::from_min_max(Pos2::new(bx, dr.bottom() - 16.0 - bh.max(2.0)), Pos2::new(bx + dbw, dr.bottom() - 16.0));
+                                cols[1].painter().rect_filled(br, CornerRadius::same(3), if *secs > 0 { rgb(theme.accent_secondary) } else { rgba(theme.surface_elevated, 0.5) });
+                                cols[1].painter().text(Pos2::new(br.center().x, dr.bottom() - 7.0), Align2::CENTER_CENTER, labels[i], mono_font(8.5), rgb(theme.text_muted));
+                            }
+                        });
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("SESSION TIMELINE").font(mono_font(9.5)).color(rgb(theme.accent)));
+                        ui.add_space(6.0);
+                        if journal.entries.is_empty() {
+                            ui.label(RichText::new("No sessions logged yet. Sessions >= 60s (or >= 30s with notes) appear here automatically.").font(body_font(11.5)).color(rgb(theme.text_muted)));
+                        } else {
+                            for e in journal.entries.iter().rev().take(40) {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&e.title).font(semi_font(12.0)).color(rgb(theme.text)));
+                                    let mins = (e.duration_secs / 60).max(1);
+                                    ui.label(RichText::new(format!("{mins}m")).font(mono_font(10.0)).color(rgb(theme.accent)));
+                                    if let Some(avg) = e.avg_fps {
+                                        let low = e.low_1pct.map(|l| format!(" · 1% {l:.0}")).unwrap_or_default();
+                                        ui.label(RichText::new(format!("{avg:.0} FPS{low}")).font(mono_font(9.8)).color(rgb([86, 236, 158])));
+                                    }
+                                    if !e.notes_snapshot.is_empty() {
+                                        ui.label(RichText::new(format!("\"{}\"", e.notes_snapshot)).font(body_font(10.5)).color(rgb(theme.text_muted)));
+                                    }
+                                });
+                            }
+                        }
+                    });
+                }
+
+                ProfileTab::Rewind => {
+                    if let RewindAction::ExportPng(summary) = render_rewind_view(ui, games, journal, blender, theme) {
+                        act.export_rewind = Some(summary);
+                    }
                 }
             }
             ui.add_space(24.0);
@@ -704,6 +858,7 @@ fn draw_evolving_badge_card(
     snap: &EvalSnapshot,
     pinned: bool,
     w: f32,
+    blender: &mut BlenderAssets,
     theme: &ThemeConfig,
 ) -> egui::Response {
     let (tier, val, next_goal, prog) = snap.badge_status(def);
@@ -735,18 +890,28 @@ fn draw_evolving_badge_card(
         egui::StrokeKind::Inside,
     );
 
-    // Tier emblem circle
+    // 3D Blender tier medallion for unlocked tiers, clean ring for locked
     let c = Pos2::new(rect.left() + 30.0, rect.top() + 38.0);
-    ui.painter().circle_filled(c, 19.0, rgba(theme.bg, 0.85));
-    ui.painter()
-        .circle_stroke(c, 19.0, Stroke::new(2.2, rgb(col)));
-    ui.painter().text(
-        c,
-        Align2::CENTER_CENTER,
-        def.short_glyph,
-        mono_font(9.5),
-        rgb(col),
-    );
+    let mut drew_3d = false;
+    if let Some(sprite) = BlenderSprite::for_badge_tier(tier)
+        && let Some(tex) = blender.get(ui.ctx(), sprite)
+    {
+        let mr = Rect::from_center_size(c, Vec2::splat(44.0));
+        draw_sprite_rect(ui.painter(), tex, mr, Color32::WHITE);
+        drew_3d = true;
+    }
+    if !drew_3d {
+        ui.painter().circle_filled(c, 19.0, rgba(theme.bg, 0.85));
+        ui.painter()
+            .circle_stroke(c, 19.0, Stroke::new(2.2, rgb(col)));
+        ui.painter().text(
+            c,
+            Align2::CENTER_CENTER,
+            def.short_glyph,
+            mono_font(9.5),
+            rgb(col),
+        );
+    }
 
     let tx = rect.left() + 58.0;
     ui.painter().text(
@@ -796,7 +961,7 @@ fn unlock_chip(
     unlocked: bool,
     color: [u8; 3],
     theme: &ThemeConfig,
-) {
+) -> egui::Response {
     let fg = if unlocked { color } else { theme.text_muted };
     let status = if unlocked { "OPEN" } else { "LOCKED" };
     let req_text = format!("({req})");
@@ -826,41 +991,52 @@ fn unlock_chip(
     let chip_w = status_w + name_w + req_w + ui.spacing().item_spacing.x * 2.0 + 22.0;
     let chip_h = row_h + 14.0;
 
-    ui.allocate_ui_with_layout(
-        Vec2::new(chip_w, chip_h),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            egui::Frame::new()
-                .fill(if unlocked {
-                    rgba(color, 0.14)
-                } else {
-                    rgba(theme.surface_elevated, 0.42)
-                })
-                .stroke(Stroke::new(
-                    1.0,
-                    if unlocked {
-                        rgba(color, 0.65)
+    let resp = ui
+        .allocate_ui_with_layout(
+            Vec2::new(chip_w, chip_h),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                egui::Frame::new()
+                    .fill(if unlocked {
+                        rgba(color, 0.14)
                     } else {
-                        rgba(theme.border, 0.35)
-                    },
-                ))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(status).font(status_font).color(rgb(fg)));
-                        ui.label(RichText::new(name).font(name_font).color(if unlocked {
-                            rgb(theme.text)
+                        rgba(theme.surface_elevated, 0.42)
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if unlocked {
+                            rgba(color, 0.65)
                         } else {
-                            rgb(theme.text_muted)
-                        }));
-                        ui.label(
-                            RichText::new(req_text)
-                                .font(req_font)
-                                .color(rgb(theme.text_muted)),
-                        );
+                            rgba(theme.border, 0.35)
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(status).font(status_font).color(rgb(fg)));
+                            ui.label(RichText::new(name).font(name_font).color(if unlocked {
+                                rgb(theme.text)
+                            } else {
+                                rgb(theme.text_muted)
+                            }));
+                            ui.label(
+                                RichText::new(req_text)
+                                    .font(req_font)
+                                    .color(rgb(theme.text_muted)),
+                            );
+                        });
                     });
-                });
-        },
-    );
+            },
+        )
+        .response;
+    if unlocked {
+        let click_resp = resp.interact(Sense::click());
+        if click_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        click_resp.on_hover_text("Click to open in Customize Studio")
+    } else {
+        resp
+    }
 }

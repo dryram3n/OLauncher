@@ -1939,7 +1939,7 @@ pub fn record_daily_login(profile: &mut ProfileState, today_ymd: &str) -> (u64, 
             profile.daily_streak = profile.daily_streak.saturating_add(1);
             true
         }
-        Some(0) => return (0, profile.daily_streak, false),
+        Some(d) if d <= 0 => return (0, profile.daily_streak, false),
         _ => {
             profile.daily_streak = 1;
             false
@@ -2017,22 +2017,22 @@ pub fn record_play_session(
     }
 }
 
-/// Return the last `days` calendar days (oldest to newest) as `(YYYY-MM-DD, minutes_played)`.
+/// Return the last `days` calendar days (oldest to newest) in LOCAL time as `(YYYY-MM-DD, minutes_played)`.
 pub fn recent_days_heatmap(profile: &ProfileState, days: usize) -> Vec<(String, u32)> {
-    let now_secs = now_epoch();
+    let dt = local_now();
+    let today_day = days_from_civil(dt.year, dt.month, dt.day);
     let mut out = Vec::with_capacity(days);
     for offset in (0..days).rev() {
-        let ts = now_secs.saturating_sub((offset as u64) * 86_400);
-        let ymd = epoch_to_ymd_approx(ts);
+        let day_num = today_day - offset as i64;
+        let ymd = civil_day_to_ymd(day_num);
         let mins = profile.daily_play_mins.get(&ymd).copied().unwrap_or(0);
         out.push((ymd, mins));
     }
     out
 }
 
-fn epoch_to_ymd_approx(epoch_secs: u64) -> String {
-    // Civil date from Unix days (Howard Hinnant's algorithm, pure integer math)
-    let z = (epoch_secs / 86_400) as i64 + 719_468;
+fn civil_day_to_ymd(day_num: i64) -> String {
+    let z = day_num + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
@@ -2226,9 +2226,19 @@ pub fn export_profile_card_png(
 
 fn fill_rect(img: &mut image::RgbaImage, x: u32, y: u32, w: u32, h: u32, col: [u8; 4]) {
     let (iw, ih) = img.dimensions();
+    let a = col[3] as f32 / 255.0;
+    let inv = 1.0 - a;
     for yy in y..(y + h).min(ih) {
         for xx in x..(x + w).min(iw) {
-            img.put_pixel(xx, yy, image::Rgba(col));
+            if col[3] == 255 {
+                img.put_pixel(xx, yy, image::Rgba(col));
+            } else {
+                let dst = img.get_pixel(xx, yy).0;
+                let r = (col[0] as f32 * a + dst[0] as f32 * inv).round() as u8;
+                let g = (col[1] as f32 * a + dst[1] as f32 * inv).round() as u8;
+                let b = (col[2] as f32 * a + dst[2] as f32 * inv).round() as u8;
+                img.put_pixel(xx, yy, image::Rgba([r, g, b, 255]));
+            }
         }
     }
 }

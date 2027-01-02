@@ -346,13 +346,21 @@ fn find_steam_art(
                     }) {
                         cover = Some(p.to_string_lossy().to_string());
                     }
-                } else if fname.starts_with("library_hero") && hero.is_none() {
+                } else if (fname.starts_with("library_hero") && !fname.contains("blur"))
+                    && hero.is_none()
+                {
                     hero = Some(p.to_string_lossy().to_string());
-                } else if fname.starts_with("logo") && logo.is_none() {
+                } else if (fname == "logo.png" || fname.starts_with("logo.")) && logo.is_none() {
                     logo = Some(p.to_string_lossy().to_string());
                 } else if (fname == "header.jpg" || fname == "header.png") && cover.is_none() {
                     cover = Some(p.to_string_lossy().to_string());
-                } else if fname.contains("icon") && icon.is_none() {
+                } else if fname.contains("icon")
+                    && matches!(
+                        p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "ico" | "webp"
+                    )
+                    && icon.is_none()
+                {
                     icon = Some(p.to_string_lossy().to_string());
                 }
             }
@@ -405,6 +413,7 @@ fn find_primary_exe_in_dir(dir: &Path, title: &str) -> Option<String> {
             score += 45;
         }
         if !title_norm.is_empty()
+            && !stem_norm.is_empty()
             && (stem_norm.contains(&title_norm) || title_norm.contains(&stem_norm))
         {
             score += 35;
@@ -508,7 +517,10 @@ pub fn scan_steam(
             let Some(appid) = state.get("appid").and_then(|v| v.as_str()) else {
                 continue;
             };
-            if appid.is_empty() || !seen_appids.insert(appid.to_string()) {
+            if appid.is_empty()
+                || !appid.chars().all(|c| c.is_ascii_digit())
+                || seen_appids.contains(appid)
+            {
                 continue;
             }
             let Some(name) = state.get("name").and_then(|v| v.as_str()) else {
@@ -529,13 +541,18 @@ pub fn scan_steam(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim();
-            if installdir.is_empty() {
+            if installdir.is_empty()
+                || installdir.contains("..")
+                || std::path::Path::new(installdir).is_absolute()
+                || installdir.contains(':')
+            {
                 continue;
             }
             let full_dir = common_dir.join(installdir);
-            if !full_dir.exists() {
+            if !full_dir.is_dir() {
                 continue;
             }
+            seen_appids.insert(appid.to_string());
             let size_bytes = state
                 .get("sizeondisk")
                 .and_then(|v| v.as_str())

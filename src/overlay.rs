@@ -42,6 +42,8 @@ pub struct OverlayTarget {
     pub appid: Option<String>,
     pub drive: String,
     pub install_dir: String,
+    pub session_started_epoch: Option<u64>,
+    pub pinned_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -53,6 +55,9 @@ pub struct OverlayHardware {
     pub cpu_threads: usize,
     pub ram_total_gb: f32,
     pub ram_used_gb: f32,
+    pub cpu_usage_pct: Option<f32>,
+    pub gpu_usage_pct: Option<f32>,
+    pub vram_used_gb: Option<f32>,
     pub display_w: u32,
     pub display_h: u32,
     pub refresh_hz: u32,
@@ -166,6 +171,7 @@ pub struct OverlayMetrics {
 pub struct OverlayStatus {
     pub visible: bool,
     pub hotkey_ok: bool,
+    pub etw_access_denied: bool,
     pub source: FpsSourceState,
     pub source_detail: String,
     pub presentmon_path: String,
@@ -173,6 +179,8 @@ pub struct OverlayStatus {
     pub target_exe: String,
     pub target_pid: Option<u32>,
     pub tracked_game: bool,
+    pub session_started_epoch: Option<u64>,
+    pub pinned_note: Option<String>,
     pub metrics: OverlayMetrics,
     pub tech: TechInfo,
     pub live_tips: Vec<String>,
@@ -433,16 +441,24 @@ pub fn parse_csv_header(line: &str) -> Option<CsvHeader> {
 
 pub fn parse_present_row(header: &CsvHeader, line: &str) -> Option<PresentFrame> {
     let cols = split_csv_line(line.trim());
-    let ft_raw = cols.get(header.frame_time_idx)?.trim();
-    let ft = ft_raw.parse::<f32>().ok()?;
-    if !ft.is_finite() || ft <= 0.0 || ft > 5000.0 {
-        return None;
-    }
     let frame_type = header
         .frame_type_idx
         .and_then(|i| cols.get(i))
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
+    let ft_raw = cols.get(header.frame_time_idx)?.trim();
+    let ft_parsed = ft_raw.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v <= 5000.0);
+    let ft = ft_parsed.or_else(|| {
+        if is_generated_frame_type(&frame_type) {
+            header
+                .displayed_idx
+                .and_then(|i| cols.get(i))
+                .and_then(|s| s.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 5000.0)
+        } else {
+            None
+        }
+    })?;
     let displayed = match header.displayed_idx.and_then(|i| cols.get(i)) {
         Some(v) => {
             let t = v.trim();
@@ -540,7 +556,7 @@ impl FrameAggregator {
             recent_sum += s.frame_time_ms as f64;
             recent_count += 1;
         }
-        let stalled = self.last_t_ms.is_some_and(|last| now_ms - last > 1500.0);
+        let stalled = self.last_t_ms.is_some_and(|last| now_ms - last > 3500.0);
         let session_secs = (self.total_frame_time_ms / 1000.0) as f32;
         m.session_secs = session_secs;
         m.sample_count = self.session_frames;
@@ -674,23 +690,34 @@ pub fn classify_module_names(names: &[String]) -> ModuleTech {
             continue;
         }
 
-        // NVIDIA
-        if n == "nvngx_dlssg.dll" || (n.contains("dlssg") && !n.contains("fsr")) {
+        // NVIDIA / Streamline
+        if n == "nvngx_dlssg.dll"
+            || n == "sl.dlss_g.dll"
+            || (n.contains("dlssg") && !n.contains("fsr"))
+        {
             push_unique(&mut out.frame_gen, "NVIDIA DLSS Frame Generation");
         }
-        if n == "nvngx_dlss.dll" {
+        if n == "nvngx_dlss.dll" || n == "sl.dlss.dll" {
             push_unique(&mut out.upscalers, "NVIDIA DLSS");
         }
-        if n == "nvngx_dlssd.dll" {
+        if n == "nvngx_dlssd.dll" || n == "sl.dlss_d.dll" {
             push_unique(&mut out.upscalers, "NVIDIA DLSS Ray Reconstruction");
         }
 
-        // AMD FSR (including DLSS-G to FSR 3 frame generation mods)
+        // AMD FSR (including FSR 3.1 unified DLLs and DLSS-G to FSR 3 mods)
         if n.contains("dlssg_to_fsr3") {
             push_unique(&mut out.frame_gen, "AMD FSR Frame Generation (DLSS-G mod)");
             push_unique(&mut out.upscalers, "AMD FSR 3");
         } else {
-            if n.contains("framegeneration") || (n.contains("fsr") && n.contains("framegen")) {
+            let is_fg_vendor = n.contains("fsr")
+                || n.contains("ffx")
+                || n.contains("fidelityfx")
+                || n.contains("amd")
+                || n.contains("dlss")
+                || n.contains("xess");
+            if (is_fg_vendor && n.contains("framegeneration"))
+                || (n.contains("fsr") && n.contains("framegen"))
+            {
                 push_unique(&mut out.frame_gen, "AMD FSR Frame Generation");
             }
             if n.contains("fsr4") {
@@ -700,6 +727,8 @@ pub fn classify_module_names(names: &[String]) -> ModuleTech {
                 || n.contains("fsr3_upscaler")
             {
                 push_unique(&mut out.upscalers, "AMD FSR 3");
+            } else if n == "amd_fidelityfx_dx12.dll" || n == "amd_fidelityfx_vk.dll" {
+                push_unique(&mut out.upscalers, "AMD FSR 3.1");
             } else if n.contains("amd_fidelityfx_upscaler") {
                 push_unique(&mut out.upscalers, "AMD FSR (FidelityFX upscaler)");
             } else if n.contains("ffx_fsr2") || n.contains("fsr2") {
@@ -813,22 +842,28 @@ pub fn download_presentmon(tools_dir: &Path) -> Result<(PathBuf, String), String
             ));
         }
         let dest = tools_dir.join("PresentMon.exe");
-        if let Err(rm_err) = std::fs::remove_file(&dest)
-            && rm_err.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(
-                "PresentMon.exe is currently in use. Hide the overlay briefly and try again."
-                    .to_string(),
-            );
+        let bak = tools_dir.join("PresentMon.exe.old");
+        let had_dest = dest.exists();
+        if had_dest {
+            let _ = std::fs::remove_file(&bak);
+            std::fs::rename(&dest, &bak).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    "PresentMon.exe is currently in use. Hide the overlay briefly and try again."
+                        .to_string()
+                } else {
+                    format!("Failed preparing PresentMon.exe update: {e}")
+                }
+            })?;
         }
-        std::fs::rename(&tmp, &dest).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                "PresentMon.exe is currently in use. Hide the overlay briefly and try again."
-                    .to_string()
-            } else {
-                format!("Failed saving PresentMon.exe: {e}")
+        if let Err(e) = std::fs::rename(&tmp, &dest) {
+            if had_dest {
+                let _ = std::fs::rename(&bak, &dest);
             }
-        })?;
+            return Err(format!("Failed saving PresentMon.exe: {e}"));
+        }
+        if had_dest {
+            let _ = std::fs::remove_file(&bak);
+        }
         Ok(dest)
     })();
     if res.is_err() {
@@ -1301,11 +1336,18 @@ pub struct EffectiveFlags {
     pub lows: bool,
     pub graph: bool,
     pub session: bool,
+    pub worst_best: bool,
     pub frame_gen: bool,
     pub upscaler: bool,
     pub present_mode: bool,
     pub hardware: bool,
     pub hardware_full: bool,
+    pub cpu_gpu: bool,
+    pub vram_ram: bool,
+    pub clock: bool,
+    pub session_timer: bool,
+    pub pinned_note: bool,
+    pub horizontal_strip: bool,
     pub tips: bool,
     pub width_logical: f32,
     pub font_scale: f32,
@@ -1328,6 +1370,7 @@ pub fn effective_flags(config: &OverlayConfig) -> EffectiveFlags {
             frame_gen: true,
             upscaler: true,
             hardware: true,
+            cpu_gpu: true,
             tips: tips_on,
             width_logical: 316.0,
             font_scale: 1.0,
@@ -1345,10 +1388,15 @@ pub fn effective_flags(config: &OverlayConfig) -> EffectiveFlags {
             present_mode: true,
             hardware: true,
             hardware_full: true,
+            cpu_gpu: true,
+            vram_ram: true,
+            clock: true,
+            session_timer: true,
             tips: tips_on,
             width_logical: 366.0,
             font_scale: 1.0,
             tips_count: if tips_on { 2 } else { 0 },
+            ..Default::default()
         },
         OverlayPreset::Benchmark => EffectiveFlags {
             fps: true,
@@ -1356,15 +1404,34 @@ pub fn effective_flags(config: &OverlayConfig) -> EffectiveFlags {
             lows: true,
             graph: true,
             session: true,
+            worst_best: true,
             frame_gen: true,
             upscaler: true,
             present_mode: true,
             hardware: true,
             hardware_full: true,
+            cpu_gpu: true,
+            vram_ram: true,
+            clock: true,
+            session_timer: true,
             tips: tips_on,
             width_logical: 404.0,
             font_scale: 1.0,
             tips_count: if tips_on { 2 } else { 0 },
+            ..Default::default()
+        },
+        OverlayPreset::Strip => EffectiveFlags {
+            fps: true,
+            frametime: true,
+            lows: true,
+            cpu_gpu: true,
+            vram_ram: true,
+            clock: true,
+            session_timer: true,
+            horizontal_strip: true,
+            width_logical: 560.0,
+            font_scale: 1.0,
+            ..Default::default()
         },
         OverlayPreset::Custom => {
             let c = &config.custom;
@@ -1372,17 +1439,32 @@ pub fn effective_flags(config: &OverlayConfig) -> EffectiveFlags {
                 fps: c.show_fps,
                 frametime: c.show_frametime,
                 lows: c.show_lows,
-                graph: c.show_graph,
+                graph: c.show_graph && !c.horizontal_strip,
                 session: c.show_session,
+                worst_best: c.show_worst_best,
                 frame_gen: c.show_frame_gen,
                 upscaler: c.show_upscaler,
                 present_mode: c.show_present_mode,
                 hardware: c.show_hardware,
                 hardware_full: c.show_hardware && c.show_hardware_full,
-                tips: c.show_tips,
-                width_logical: c.width.clamp(250.0, 480.0),
+                cpu_gpu: c.show_cpu_gpu,
+                vram_ram: c.show_vram_ram,
+                clock: c.show_clock,
+                session_timer: c.show_session_timer,
+                pinned_note: c.show_pinned_note,
+                horizontal_strip: c.horizontal_strip,
+                tips: c.show_tips && !c.horizontal_strip,
+                width_logical: if c.horizontal_strip {
+                    c.width.clamp(380.0, 960.0)
+                } else {
+                    c.width.clamp(250.0, 480.0)
+                },
                 font_scale: c.font_scale.clamp(0.8, 1.4),
-                tips_count: if c.show_tips { 1 } else { 0 },
+                tips_count: if c.show_tips {
+                    c.tips_count.clamp(1, 3) as usize
+                } else {
+                    0
+                },
             }
         }
     }
@@ -1469,6 +1551,7 @@ pub struct HudContent {
     pub hero_badge: Option<(String, HudTone)>,
     pub tip_progress: Option<(usize, usize)>,
     pub blocks: Vec<HudBlock>,
+    pub strip_items: Vec<(String, String, HudTone)>,
     pub footer: String,
     pub flags: EffectiveFlags,
     pub palette: HudPalette,
@@ -1477,6 +1560,64 @@ pub struct HudContent {
     pub offset_x: i32,
     pub offset_y: i32,
     pub user_scale: f32,
+}
+
+pub fn local_clock_hhmm() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        unsafe extern "system" {
+            fn GetLocalTime(lp: *mut SystemTime);
+        }
+        let mut st = SystemTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe { GetLocalTime(&mut st) };
+        format!("{:02}:{:02}", st.hour, st.minute)
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = now_epoch() % 86400;
+        format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+pub fn format_session_timer(secs: f32) -> String {
+    let total = secs.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+pub fn pinned_note_lines(note: &str) -> Vec<String> {
+    note.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .take(2)
+        .map(|l| truncate_chars(l, 72))
+        .collect()
 }
 
 pub fn compose_hud(
@@ -1597,7 +1738,7 @@ pub fn compose_hud(
             },
             HudTone::Normal,
         ));
-        if config.preset == OverlayPreset::Benchmark {
+        if flags.worst_best {
             core.push(HudRow::new(
                 "Worst / best",
                 if m.worst_ms > 0.0 {
@@ -1608,6 +1749,50 @@ pub fn compose_hud(
                 HudTone::Normal,
             ));
         }
+    }
+    if flags.cpu_gpu && (hw.cpu_usage_pct.is_some() || hw.gpu_usage_pct.is_some()) {
+        if let Some(gpu_pct) = hw.gpu_usage_pct {
+            let tone = if gpu_pct >= 96.0 {
+                HudTone::Warn
+            } else {
+                HudTone::Accent
+            };
+            core.push(HudRow::new("GPU load", format!("{gpu_pct:.0}%"), tone));
+        }
+        if let Some(cpu_pct) = hw.cpu_usage_pct {
+            let tone = if cpu_pct >= 92.0 {
+                HudTone::Warn
+            } else {
+                HudTone::Normal
+            };
+            core.push(HudRow::new("CPU load", format!("{cpu_pct:.0}%"), tone));
+        }
+    }
+    if flags.vram_ram && hw.vram_used_gb.is_some() {
+        let used = hw.vram_used_gb.unwrap_or(0.0);
+        let label = if !hw.vram.trim().is_empty() {
+            format!("{used:.1} GB / {}", hw.vram)
+        } else {
+            format!("{used:.1} GB")
+        };
+        core.push(HudRow::new("VRAM used", label, HudTone::Normal));
+    }
+    let effective_session_secs = if m.session_secs > 0.0 {
+        m.session_secs
+    } else if let Some(started) = status.session_started_epoch {
+        now_epoch().saturating_sub(started) as f32
+    } else {
+        0.0
+    };
+    if flags.session_timer && effective_session_secs > 0.0 {
+        core.push(HudRow::new(
+            "Session",
+            format_session_timer(effective_session_secs),
+            HudTone::Muted,
+        ));
+    }
+    if flags.clock {
+        core.push(HudRow::new("Clock", local_clock_hhmm(), HudTone::Muted));
     }
     if flags.frame_gen {
         let (value, tone) = if m.frame_gen_active {
@@ -1733,6 +1918,22 @@ pub fn compose_hud(
     }
 
     let mut tip_progress: Option<(usize, usize)> = None;
+    if flags.pinned_note
+        && let Some(ref note) = status.pinned_note
+    {
+        let lines = pinned_note_lines(note);
+        if !lines.is_empty() {
+            if !blocks.is_empty() {
+                blocks.push(HudBlock::Separator);
+            }
+            let note_rows = lines
+                .into_iter()
+                .enumerate()
+                .map(|(i, l)| HudRow::new(if i == 0 { "Note" } else { "" }, l, HudTone::Accent))
+                .collect();
+            blocks.push(HudBlock::Rows(note_rows));
+        }
+    }
     if flags.tips && flags.tips_count > 0 && !tip_pool.is_empty() {
         let mut picked: Vec<String> = Vec::new();
         for i in 0..flags.tips_count.min(tip_pool.len()) {
@@ -1752,6 +1953,11 @@ pub fn compose_hud(
         }
     }
 
+    let hotkey_lbl = if config.hotkey.trim().is_empty() {
+        OVERLAY_HOTKEY_LABEL
+    } else {
+        config.hotkey.trim()
+    };
     let source_short = match status.source {
         FpsSourceState::Live => "FPS via PresentMon",
         FpsSourceState::NotInstalled => "FPS helper missing · see Overlay page",
@@ -1761,10 +1967,68 @@ pub fn compose_hud(
         FpsSourceState::Idle => "FPS: idle",
     };
     let footer = if flags.width_logical < 240.0 {
-        format!("Beta · {OVERLAY_HOTKEY_LABEL}")
+        format!("Beta · {hotkey_lbl}")
     } else {
-        format!("Beta · {OVERLAY_HOTKEY_LABEL} · {source_short}")
+        format!("Beta · {hotkey_lbl} · {source_short}")
     };
+
+    let mut strip_items: Vec<(String, String, HudTone)> = Vec::new();
+    if flags.horizontal_strip {
+        if flags.fps {
+            strip_items.push(("FPS".to_string(), fps_value.clone(), fps_tone));
+        }
+        if flags.frametime {
+            strip_items.push((
+                "FT".to_string(),
+                if m.frametime_ms > 0.0 {
+                    format!("{:.1}ms", m.frametime_ms)
+                } else {
+                    "--".to_string()
+                },
+                HudTone::Normal,
+            ));
+        }
+        if flags.lows {
+            strip_items.push((
+                "1%".to_string(),
+                if m.low_1pct > 0.0 {
+                    format!("{:.0}", m.low_1pct.round())
+                } else {
+                    "--".to_string()
+                },
+                HudTone::Normal,
+            ));
+        }
+        if flags.cpu_gpu {
+            if let Some(gpu_pct) = hw.gpu_usage_pct {
+                strip_items.push(("GPU".to_string(), format!("{gpu_pct:.0}%"), HudTone::Accent));
+            }
+            if let Some(cpu_pct) = hw.cpu_usage_pct {
+                strip_items.push(("CPU".to_string(), format!("{cpu_pct:.0}%"), HudTone::Normal));
+            }
+        }
+        if flags.vram_ram {
+            if let Some(vram) = hw.vram_used_gb {
+                strip_items.push(("VRAM".to_string(), format!("{vram:.1}G"), HudTone::Normal));
+            } else if hw.ram_used_gb > 0.0 {
+                strip_items.push((
+                    "RAM".to_string(),
+                    format!("{:.1}G", hw.ram_used_gb),
+                    HudTone::Normal,
+                ));
+            }
+        }
+        if flags.session_timer && effective_session_secs > 0.0 {
+            strip_items.push((
+                "TIME".to_string(),
+                format_session_timer(effective_session_secs),
+                HudTone::Muted,
+            ));
+        }
+        if flags.clock {
+            strip_items.push(("CLK".to_string(), local_clock_hhmm(), HudTone::Muted));
+        }
+    }
 
     HudContent {
         header: format!(
@@ -1783,6 +2047,7 @@ pub fn compose_hud(
         hero_badge,
         tip_progress,
         blocks,
+        strip_items,
         footer,
         flags,
         palette: palette.clone(),
@@ -1794,10 +2059,20 @@ pub fn compose_hud(
     }
 }
 
+#[cfg(test)]
 pub fn build_tip_pool(live: &[String], fetched: &[String]) -> Vec<String> {
+    build_tip_pool_with_hotkey(live, fetched, OVERLAY_HOTKEY_LABEL)
+}
+
+pub fn build_tip_pool_with_hotkey(live: &[String], fetched: &[String], hotkey: &str) -> Vec<String> {
     let mut pool: Vec<String> = Vec::new();
+    let hk = if hotkey.trim().is_empty() {
+        OVERLAY_HOTKEY_LABEL
+    } else {
+        hotkey.trim()
+    };
     let defaults = [
-        format!("Press {OVERLAY_HOTKEY_LABEL} to show or hide this overlay."),
+        format!("Press {hk} to show or hide this overlay."),
         "Quick lookups for this game: PCGamingWiki, Steam Guides, Reddit, HowLongToBeat and more in OLauncher > Overlay.".to_string(),
     ];
     for tip in live.iter().chain(fetched.iter()).chain(defaults.iter()) {
@@ -1879,23 +2154,25 @@ mod win {
         CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-        DEFAULT_CHARSET, DEFAULT_PITCH, DEVMODEW, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT,
-        DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-        ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, FF_DONTCARE, GetDC, GetDeviceCaps,
-        GetMonitorInfoW, GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, HMONITOR, LOGPIXELSX,
-        MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow, OUT_DEFAULT_PRECIS, ReleaseDC,
-        SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+        AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
+        BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
+        CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DEVMODEW, DIB_RGB_COLORS,
+        DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+        DeleteObject, DrawTextW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, FF_DONTCARE,
+        GdiFlush, GetDC, GetDeviceCaps, GetMonitorInfoW, GetTextExtentPoint32W, HDC, HFONT,
+        HGDIOBJ, HMONITOR, LOGPIXELSX, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
+        OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    use windows_sys::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleBaseNameW};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32EnumProcessModules, K32EnumProcessModulesEx, K32GetModuleBaseNameW, LIST_MODULES_ALL,
+    };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-        QueryFullProcessImageNameW,
+        GetSystemTimes, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_VM_READ, QueryFullProcessImageNameW,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+        MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetForegroundWindow,
@@ -2052,12 +2329,17 @@ mod win {
             }
             let mut modules: Vec<*mut std::ffi::c_void> = vec![std::ptr::null_mut(); 1536];
             let mut needed: u32 = 0;
-            let ok = K32EnumProcessModules(
+            let buf_bytes = (modules.len() * std::mem::size_of::<*mut std::ffi::c_void>()) as u32;
+            let mut ok = K32EnumProcessModulesEx(
                 h,
                 modules.as_mut_ptr(),
-                (modules.len() * std::mem::size_of::<*mut std::ffi::c_void>()) as u32,
+                buf_bytes,
                 &mut needed,
+                LIST_MODULES_ALL,
             );
+            if ok == 0 {
+                ok = K32EnumProcessModules(h, modules.as_mut_ptr(), buf_bytes, &mut needed);
+            }
             if ok == 0 {
                 let limited = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                 let denied = limited.is_null();
@@ -2083,6 +2365,256 @@ mod win {
             }
             CloseHandle(h);
             Ok(names)
+        }
+    }
+
+    // ---------- Non-admin live telemetry (CPU GetSystemTimes + GPU PDH English counters) ----------
+
+    #[derive(Default)]
+    struct CpuMonitor {
+        prev_idle: u64,
+        prev_total: u64,
+        initialized: bool,
+    }
+
+    impl CpuMonitor {
+        fn sample(&mut self) -> Option<f32> {
+            use windows_sys::Win32::Foundation::FILETIME;
+            let ft_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+            let mut idle = FILETIME::default();
+            let mut kernel = FILETIME::default();
+            let mut user = FILETIME::default();
+            let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+            if ok == 0 {
+                return None;
+            }
+            let i = ft_u64(idle);
+            let t = ft_u64(kernel).saturating_add(ft_u64(user));
+            if !self.initialized {
+                self.prev_idle = i;
+                self.prev_total = t;
+                self.initialized = true;
+                return None;
+            }
+            let di = i.saturating_sub(self.prev_idle);
+            let dt = t.saturating_sub(self.prev_total);
+            self.prev_idle = i;
+            self.prev_total = t;
+            if dt == 0 {
+                return None;
+            }
+            let busy = dt.saturating_sub(di) as f64 / dt as f64 * 100.0;
+            Some(busy.clamp(0.0, 100.0) as f32)
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct PdhFmtCounterValue {
+        c_status: u32,
+        _pad: u32,
+        double_value: f64,
+    }
+
+    #[repr(C)]
+    struct PdhFmtCounterValueItemW {
+        sz_name: *mut u16,
+        fmt_value: PdhFmtCounterValue,
+    }
+
+    type PdhOpenQueryWFn = unsafe extern "system" fn(*const u16, usize, *mut isize) -> u32;
+    type PdhAddEnglishCounterWFn = unsafe extern "system" fn(isize, *const u16, usize, *mut isize) -> u32;
+    type PdhCollectQueryDataFn = unsafe extern "system" fn(isize) -> u32;
+    type PdhGetFormattedCounterArrayWFn =
+        unsafe extern "system" fn(isize, u32, *mut u32, *mut u32, *mut PdhFmtCounterValueItemW) -> u32;
+    type PdhCloseQueryFn = unsafe extern "system" fn(isize) -> u32;
+
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
+
+    struct PdhGpuMonitor {
+        query: isize,
+        gpu_util_counter: isize,
+        vram_used_counter: isize,
+        collect: PdhCollectQueryDataFn,
+        get_array: PdhGetFormattedCounterArrayWFn,
+        close: PdhCloseQueryFn,
+        primed: bool,
+    }
+
+    impl PdhGpuMonitor {
+        fn try_new() -> Option<Self> {
+            unsafe {
+                let lib_name = wide("pdh.dll");
+                let hmod = LoadLibraryW(lib_name.as_ptr());
+                if hmod.is_null() {
+                    return None;
+                }
+                let open: PdhOpenQueryWFn = std::mem::transmute(GetProcAddress(hmod, c"PdhOpenQueryW".as_ptr().cast())?);
+                let add_en: PdhAddEnglishCounterWFn = std::mem::transmute(GetProcAddress(hmod, c"PdhAddEnglishCounterW".as_ptr().cast())?);
+                let collect: PdhCollectQueryDataFn = std::mem::transmute(GetProcAddress(hmod, c"PdhCollectQueryData".as_ptr().cast())?);
+                let get_array: PdhGetFormattedCounterArrayWFn = std::mem::transmute(GetProcAddress(hmod, c"PdhGetFormattedCounterArrayW".as_ptr().cast())?);
+                let close: PdhCloseQueryFn = std::mem::transmute(GetProcAddress(hmod, c"PdhCloseQuery".as_ptr().cast())?);
+
+                let mut query: isize = 0;
+                if open(std::ptr::null(), 0, &mut query) != 0 || query == 0 {
+                    return None;
+                }
+                let mut gpu_c: isize = 0;
+                let gpu_path = wide(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
+                let _ = add_en(query, gpu_path.as_ptr(), 0, &mut gpu_c);
+                let mut vram_c: isize = 0;
+                let vram_path = wide(r"\GPU Adapter Memory(*)\Dedicated Usage");
+                let _ = add_en(query, vram_path.as_ptr(), 0, &mut vram_c);
+                if gpu_c == 0 && vram_c == 0 {
+                    let _ = close(query);
+                    return None;
+                }
+                Some(Self {
+                    query,
+                    gpu_util_counter: gpu_c,
+                    vram_used_counter: vram_c,
+                    collect,
+                    get_array,
+                    close,
+                    primed: false,
+                })
+            }
+        }
+
+        fn sum_counter(&self, counter: isize) -> Option<f64> {
+            if counter == 0 {
+                return None;
+            }
+            unsafe {
+                let mut buf_size: u32 = 0;
+                let mut item_count: u32 = 0;
+                let st = (self.get_array)(
+                    counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buf_size,
+                    &mut item_count,
+                    std::ptr::null_mut(),
+                );
+                if st != PDH_MORE_DATA || buf_size == 0 || buf_size > 2 * 1024 * 1024 {
+                    return None;
+                }
+                let mut buf = vec![0u8; buf_size as usize];
+                let st2 = (self.get_array)(
+                    counter,
+                    PDH_FMT_DOUBLE,
+                    &mut buf_size,
+                    &mut item_count,
+                    buf.as_mut_ptr().cast(),
+                );
+                if st2 != 0 || item_count == 0 {
+                    return None;
+                }
+                let items = std::slice::from_raw_parts(
+                    buf.as_ptr() as *const PdhFmtCounterValueItemW,
+                    item_count as usize,
+                );
+                let mut sum = 0.0f64;
+                for it in items {
+                    if it.fmt_value.c_status == 0 && it.fmt_value.double_value.is_finite() {
+                        sum += it.fmt_value.double_value.max(0.0);
+                    }
+                }
+                Some(sum)
+            }
+        }
+
+        fn sample(&mut self) -> (Option<f32>, Option<f32>) {
+            unsafe {
+                if (self.collect)(self.query) != 0 {
+                    return (None, None);
+                }
+            }
+            if !self.primed {
+                self.primed = true;
+                return (None, None);
+            }
+            let gpu_pct = self
+                .sum_counter(self.gpu_util_counter)
+                .map(|v| v.clamp(0.0, 100.0) as f32);
+            let vram_gb = self
+                .sum_counter(self.vram_used_counter)
+                .map(|bytes| (bytes / (1024.0 * 1024.0 * 1024.0)).max(0.0) as f32);
+            (gpu_pct, vram_gb)
+        }
+    }
+
+    impl Drop for PdhGpuMonitor {
+        fn drop(&mut self) {
+            if self.query != 0 {
+                unsafe {
+                    let _ = (self.close)(self.query);
+                }
+            }
+        }
+    }
+
+    struct FontSet {
+        scale_q: u32,
+        translucent: bool,
+        header: HFONT,
+        game: HFONT,
+        fps: HFONT,
+        unit: HFONT,
+        badge: HFONT,
+        label: HFONT,
+        value: HFONT,
+        small: HFONT,
+        tip: HFONT,
+        graph_lbl: HFONT,
+    }
+
+    impl FontSet {
+        unsafe fn new(scale: f32, translucent: bool) -> Self {
+            let quality = if translucent {
+                ANTIALIASED_QUALITY
+            } else {
+                CLEARTYPE_QUALITY
+            };
+            unsafe {
+                Self {
+                    scale_q: (scale * 100.0).round() as u32,
+                    translucent,
+                    header: make_font(9.0 * scale, 700, "Segoe UI", quality),
+                    game: make_font(14.0 * scale, 600, "Segoe UI", quality),
+                    fps: make_font(37.0 * scale, 700, "Segoe UI", quality),
+                    unit: make_font(10.0 * scale, 600, "Segoe UI", quality),
+                    badge: make_font(9.0 * scale, 700, "Segoe UI", quality),
+                    label: make_font(10.8 * scale, 400, "Segoe UI", quality),
+                    value: make_font(10.8 * scale, 600, "Segoe UI", quality),
+                    small: make_font(8.8 * scale, 400, "Segoe UI", quality),
+                    tip: make_font(10.3 * scale, 400, "Segoe UI", quality),
+                    graph_lbl: make_font(8.2 * scale, 700, "Segoe UI", quality),
+                }
+            }
+        }
+    }
+
+    impl Drop for FontSet {
+        fn drop(&mut self) {
+            unsafe {
+                for f in [
+                    self.header,
+                    self.game,
+                    self.fps,
+                    self.unit,
+                    self.badge,
+                    self.label,
+                    self.value,
+                    self.small,
+                    self.tip,
+                    self.graph_lbl,
+                ] {
+                    if !f.is_null() {
+                        DeleteObject(f);
+                    }
+                }
+            }
         }
     }
 
@@ -2218,6 +2750,7 @@ mod win {
         last_toggle_req: u32,
         hotkey_registered: bool,
         hotkey_wanted: bool,
+        hotkey_spec: String,
         last_hotkey_retry: Instant,
         pm: Option<PathBuf>,
         pm_key: String,
@@ -2231,12 +2764,17 @@ mod win {
         worker_had_error: bool,
         worker_header: bool,
         worker_cooldown: Option<Instant>,
+        etw_access_denied: bool,
         aggregator: FrameAggregator,
         tech: TechInfo,
         last_tech_scan: Option<Instant>,
         tech_pid: Option<u32>,
         hardware: OverlayHardware,
+        cpu_mon: CpuMonitor,
+        gpu_mon: Option<PdhGpuMonitor>,
         last_ram_poll: Instant,
+        last_sys_poll: Instant,
+        font_cache: Option<FontSet>,
         last_draw: Option<Instant>,
         last_draw_sig: u64,
         last_topmost_assert: Instant,
@@ -2244,6 +2782,8 @@ mod win {
         last_mon: Option<RECT>,
         tips_started: Instant,
         visible: bool,
+        crosshair_visible: bool,
+        last_crosshair_sig: u64,
         start: Instant,
         last_worker_error: Option<String>,
     }
@@ -2340,7 +2880,8 @@ mod win {
                 let flush_lines = |text: &str, pending: &mut String, tx: &Sender<WorkerMsg>| {
                     pending.push_str(text);
                     if pending.len() > 8192 {
-                        let cut = pending.len().saturating_sub(4096);
+                        let target_cut = pending.len().saturating_sub(4096);
+                        let cut = pending.floor_char_boundary(target_cut);
                         if let Some(pos) = pending[cut..].find('\n') {
                             pending.drain(..cut + pos + 1);
                         } else {
@@ -2364,9 +2905,12 @@ mod win {
                         Ok(0) => break,
                         Ok(n) => {
                             raw.extend_from_slice(&chunk[..n]);
-                            let is_u16 = *mode_utf16.get_or_insert_with(|| {
-                                raw.len() >= 2
-                                    && (raw.starts_with(&[0xFF, 0xFE])
+                            if mode_utf16.is_none() {
+                                if raw.len() < 2 {
+                                    continue;
+                                }
+                                mode_utf16 = Some(
+                                    raw.starts_with(&[0xFF, 0xFE])
                                         || raw
                                             .iter()
                                             .skip(1)
@@ -2374,8 +2918,10 @@ mod win {
                                             .take(16)
                                             .filter(|b| **b == 0)
                                             .count()
-                                            >= 3)
-                            });
+                                            >= 3,
+                                );
+                            }
+                            let is_u16 = mode_utf16.unwrap_or(false);
                             if is_u16 {
                                 let even = raw.len() & !1;
                                 if even >= 2 {
@@ -2477,6 +3023,29 @@ mod win {
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
 
+            let ch_title = wide("OLauncher Crosshair");
+            let ch_hwnd = CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE,
+                class_name.as_ptr(),
+                ch_title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                10,
+                10,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null(),
+            );
+            if !ch_hwnd.is_null() {
+                SetWindowLongPtrW(ch_hwnd, GWLP_USERDATA, 1);
+            }
+
             let (tx, rx) = unbounded();
             let mut rt = Runtime {
                 manual_on: false,
@@ -2485,6 +3054,7 @@ mod win {
                 last_toggle_req: 0,
                 hotkey_registered: false,
                 hotkey_wanted: false,
+                hotkey_spec: String::new(),
                 last_hotkey_retry: Instant::now() - Duration::from_secs(10),
                 pm: None,
                 pm_key: String::new(),
@@ -2498,12 +3068,17 @@ mod win {
                 worker_had_error: false,
                 worker_header: false,
                 worker_cooldown: None,
+                etw_access_denied: false,
                 aggregator: FrameAggregator::default(),
                 tech: TechInfo::default(),
                 last_tech_scan: None,
                 tech_pid: None,
                 hardware: OverlayHardware::default(),
+                cpu_mon: CpuMonitor::default(),
+                gpu_mon: PdhGpuMonitor::try_new(),
                 last_ram_poll: Instant::now() - Duration::from_secs(10),
+                last_sys_poll: Instant::now() - Duration::from_secs(10),
+                font_cache: None,
                 last_draw: None,
                 last_draw_sig: 0,
                 last_topmost_assert: Instant::now() - Duration::from_secs(10),
@@ -2511,6 +3086,8 @@ mod win {
                 last_mon: None,
                 tips_started: Instant::now(),
                 visible: false,
+                crosshair_visible: false,
+                last_crosshair_sig: 0,
                 start: Instant::now(),
                 last_worker_error: None,
             };
@@ -2528,13 +3105,22 @@ mod win {
                 if IsWindow(hwnd) == 0 {
                     break;
                 }
-                tick(&shared, &tools_dir, hwnd, &mut rt);
-                std::thread::sleep(Duration::from_millis(16));
+                tick(&shared, &tools_dir, hwnd, ch_hwnd, &mut rt);
+                let sleep_ms = if rt.visible { 50 } else { 200 };
+                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
 
             stop_worker(&mut rt);
+            rt.font_cache = None;
             if rt.hotkey_registered {
                 UnregisterHotKey(hwnd, HOTKEY_ID);
+            }
+            if !ch_hwnd.is_null() {
+                if rt.crosshair_visible {
+                    ShowWindow(ch_hwnd, SW_HIDE);
+                }
+                SetWindowLongPtrW(ch_hwnd, GWLP_USERDATA, 0);
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(ch_hwnd);
             }
             if rt.visible {
                 ShowWindow(hwnd, SW_HIDE);
@@ -2568,9 +3154,23 @@ mod win {
     }
 
     #[allow(unused_assignments)]
-    fn tick(shared: &Arc<Mutex<OverlayShared>>, tools_dir: &Path, hwnd: HWND, rt: &mut Runtime) {
+    fn tick(
+        shared: &Arc<Mutex<OverlayShared>>,
+        tools_dir: &Path,
+        hwnd: HWND,
+        ch_hwnd: HWND,
+        rt: &mut Runtime,
+    ) {
         let now = Instant::now();
         let snap = snapshot_shared(shared);
+
+        // If the master switch is disabled, clear any latched manual-on state so toggling
+        // back on never pops up unexpectedly.
+        if !snap.config.enabled {
+            rt.manual_on = false;
+            rt.manual_off = false;
+            rt.hotkey_pending = false;
+        }
 
         // A finished auto-show session (game exited or option off) clears any manual hide.
         if !snap.config.auto_show_in_games || !snap.auto_game_running {
@@ -2586,7 +3186,7 @@ mod win {
                 toggle = !toggle;
             }
         }
-        if toggle {
+        if toggle && snap.config.enabled {
             let auto_show =
                 snap.config.auto_show_in_games && snap.auto_game_running && !rt.manual_off;
             let visible_now = snap.config.enabled && (rt.manual_on || auto_show);
@@ -2598,12 +3198,13 @@ mod win {
                 rt.manual_on = true;
                 rt.manual_off = false;
             }
+            rt.etw_access_denied = false;
             rt.last_draw = None;
         }
 
         // Hotkey registration follows config; retry every 5 s if it failed.
         let want_hotkey = snap.config.hotkey_enabled;
-        if want_hotkey != rt.hotkey_wanted {
+        if want_hotkey != rt.hotkey_wanted || snap.config.hotkey != rt.hotkey_spec {
             if rt.hotkey_registered {
                 unsafe {
                     UnregisterHotKey(hwnd, HOTKEY_ID);
@@ -2611,20 +3212,18 @@ mod win {
                 rt.hotkey_registered = false;
             }
             rt.hotkey_wanted = want_hotkey;
+            rt.hotkey_spec = snap.config.hotkey.clone();
             rt.last_hotkey_retry = now - Duration::from_secs(10);
         }
         if rt.hotkey_wanted
             && !rt.hotkey_registered
             && rt.last_hotkey_retry.elapsed() >= Duration::from_secs(5)
         {
-            let ok = unsafe {
-                RegisterHotKey(
-                    hwnd,
-                    HOTKEY_ID,
-                    MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                    VK_O,
-                )
-            };
+            let (mods, vk) = crate::hotkey::parse_hotkey(&rt.hotkey_spec).unwrap_or((
+                crate::hotkey::MOD_CTRL_BIT | crate::hotkey::MOD_SHIFT_BIT,
+                VK_O,
+            ));
+            let ok = unsafe { RegisterHotKey(hwnd, HOTKEY_ID, mods | MOD_NOREPEAT, vk) };
             rt.hotkey_registered = ok != 0;
             rt.last_hotkey_retry = now;
         }
@@ -2649,6 +3248,23 @@ mod win {
                 rt.hardware.ram_total_gb = total;
             }
             rt.last_ram_poll = Instant::now();
+        }
+        if (rt.visible || snap.config.enabled)
+            && rt.last_sys_poll.elapsed() >= Duration::from_millis(1500)
+        {
+            if let Some(cpu_pct) = rt.cpu_mon.sample() {
+                rt.hardware.cpu_usage_pct = Some(cpu_pct);
+            }
+            if let Some(ref mut gpu_mon) = rt.gpu_mon {
+                let (gpu_pct, vram_gb) = gpu_mon.sample();
+                if gpu_pct.is_some() {
+                    rt.hardware.gpu_usage_pct = gpu_pct;
+                }
+                if vram_gb.is_some() {
+                    rt.hardware.vram_used_gb = vram_gb;
+                }
+            }
+            rt.last_sys_poll = now;
         }
 
         let auto_show = snap.config.auto_show_in_games && snap.auto_game_running && !rt.manual_off;
@@ -2676,11 +3292,18 @@ mod win {
                 }
                 rt.visible = false;
             }
+            if rt.crosshair_visible && !ch_hwnd.is_null() {
+                unsafe {
+                    ShowWindow(ch_hwnd, SW_HIDE);
+                }
+                rt.crosshair_visible = false;
+            }
             if rt.worker.is_some() {
                 stop_worker(rt);
             }
             rt.worker_key.clear();
             rt.worker_cooldown = None;
+            rt.etw_access_denied = false;
             rt.last_worker_error = None;
             rt.aggregator.clear();
             write_status(
@@ -2689,6 +3312,7 @@ mod win {
                 OverlayStatus {
                     visible: false,
                     hotkey_ok: rt.hotkey_registered,
+                    etw_access_denied: false,
                     source: FpsSourceState::Idle,
                     source_detail: "Overlay is hidden".to_string(),
                     presentmon_path: pm_display,
@@ -2701,6 +3325,7 @@ mod win {
 
         // Resolve the active target: tracked game first, otherwise the foreground process.
         let fg = foreground_process();
+        let fg_pid = fg.as_ref().map(|(_, p, _, _)| *p).unwrap_or(0);
         let self_pid = std::process::id();
         let (label, pid, exe, tracked_game, target_hwnd) = if let Some(ref t) = snap.target {
             if let Some(tpid) = t.pid {
@@ -2731,13 +3356,13 @@ mod win {
             }
         } else {
             match fg {
-                Some((fh, fp, fe, _)) if !is_shell_exe(&fe) && !fe.is_empty() => {
+                Some((fh, fp, ref fe, _)) if !is_shell_exe(fe) && !fe.is_empty() => {
                     let label = if fp == self_pid || fe.eq_ignore_ascii_case("olauncher.exe") {
                         "OLauncher (preview)".to_string()
                     } else {
-                        pretty_exe_label(&fe)
+                        pretty_exe_label(fe)
                     };
-                    (label, Some(fp), fe, false, fh)
+                    (label, Some(fp), fe.clone(), false, fh)
                 }
                 _ => (
                     "No game detected".to_string(),
@@ -2763,7 +3388,33 @@ mod win {
             }
         }
 
-        let key = if let Some(p) = pid {
+        // Hide temporarily if the user enabled hide_when_unfocused and alt-tabbed away from the tracked game.
+        let unfocused_hide = snap.config.hide_when_unfocused
+            && tracked_game
+            && !rt.manual_on
+            && pid.is_some_and(|p| fg_pid != 0 && fg_pid != p && fg_pid != self_pid);
+        if unfocused_hide {
+            if rt.visible {
+                unsafe {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                rt.visible = false;
+            }
+            if rt.crosshair_visible && !ch_hwnd.is_null() {
+                unsafe {
+                    ShowWindow(ch_hwnd, SW_HIDE);
+                }
+                rt.crosshair_visible = false;
+            }
+            return;
+        }
+
+        // Never spawn PresentMon against OLauncher itself.
+        let is_self_target = pid == Some(self_pid) || exe.eq_ignore_ascii_case("olauncher.exe");
+
+        let key = if is_self_target {
+            String::new()
+        } else if let Some(p) = pid {
             format!("pid:{p}|{}", exe)
         } else if !exe.is_empty() {
             format!("exe:{}", exe.to_ascii_lowercase())
@@ -2774,53 +3425,70 @@ mod win {
             stop_worker(rt);
             rt.worker_key = key.clone();
             rt.worker_cooldown = None;
+            rt.etw_access_denied = false;
             rt.last_worker_error = None;
             rt.tech_pid = None;
             rt.last_tech_scan = None;
         }
 
-        // Process module scan for upscaler / frame gen modules.
-        let need_tech = match (pid, rt.tech_pid, rt.last_tech_scan) {
-            (Some(p), Some(prev), Some(at)) => p != prev || at.elapsed() > Duration::from_secs(12),
-            (Some(_), _, _) => true,
-            (None, _, _) => rt.tech.state != TechScanState::Unavailable,
-        };
-        if need_tech {
-            if let Some(p) = pid {
-                match scan_process_modules(p) {
-                    Ok(names) => {
-                        let cls = classify_module_names(&names);
-                        rt.tech = TechInfo {
-                            state: TechScanState::Ok,
-                            upscalers: cls.upscalers,
-                            frame_gen: cls.frame_gen,
-                            modules_scanned: names.len(),
-                            note: String::new(),
-                            scanned_pid: Some(p),
-                        };
+        // Anti-cheat-safe single process module scan per tracked game PID (never re-scan every 12s,
+        // never scan non-game foreground apps, never retry after Denied).
+        if !snap.config.scan_game_modules {
+            rt.tech = TechInfo {
+                state: TechScanState::NotScanned,
+                note: "Module scan disabled in Overlay settings.".to_string(),
+                ..Default::default()
+            };
+        } else if tracked_game && !is_self_target {
+            let need_tech = match (pid, rt.tech_pid) {
+                (Some(p), Some(prev)) => p != prev,
+                (Some(_), None) => true,
+                (None, _) => rt.tech.state != TechScanState::Unavailable,
+            };
+            if need_tech {
+                if let Some(p) = pid {
+                    match scan_process_modules(p) {
+                        Ok(names) => {
+                            let cls = classify_module_names(&names);
+                            rt.tech = TechInfo {
+                                state: TechScanState::Ok,
+                                upscalers: cls.upscalers,
+                                frame_gen: cls.frame_gen,
+                                modules_scanned: names.len(),
+                                note: String::new(),
+                                scanned_pid: Some(p),
+                            };
+                        }
+                        Err(state) => {
+                            rt.tech = TechInfo {
+                                state,
+                                note: if state == TechScanState::Denied {
+                                    "The process blocks module scans (anti-cheat or higher integrity level).".to_string()
+                                } else {
+                                    "Could not read the module list for this process.".to_string()
+                                },
+                                scanned_pid: Some(p),
+                                ..Default::default()
+                            };
+                        }
                     }
-                    Err(state) => {
-                        rt.tech = TechInfo {
-                            state,
-                            note: if state == TechScanState::Denied {
-                                "The process blocks module scans (anti-cheat or higher integrity level).".to_string()
-                            } else {
-                                "Could not read the module list for this process.".to_string()
-                            },
-                            scanned_pid: Some(p),
-                            ..Default::default()
-                        };
-                    }
+                } else {
+                    rt.tech = TechInfo {
+                        state: TechScanState::Unavailable,
+                        note: "No active game process".to_string(),
+                        ..Default::default()
+                    };
                 }
-            } else {
-                rt.tech = TechInfo {
-                    state: TechScanState::Unavailable,
-                    note: "No active game process".to_string(),
-                    ..Default::default()
-                };
+                rt.last_tech_scan = Some(now);
+                rt.tech_pid = pid;
             }
-            rt.last_tech_scan = Some(now);
-            rt.tech_pid = pid;
+        } else {
+            rt.tech = TechInfo {
+                state: TechScanState::NotScanned,
+                note: "Waiting for tracked game process".to_string(),
+                ..Default::default()
+            };
+            rt.tech_pid = None;
         }
 
         // PresentMon worker lifecycle + FPS source state.
@@ -2835,10 +3503,20 @@ mod win {
                 source_detail =
                     "PresentMon helper is not installed. Install it free on the Overlay page."
                         .to_string();
+            } else if is_self_target {
+                source = FpsSourceState::NoFrames;
+                source_detail = "Previewing overlay over OLauncher. Launch a game for live FPS."
+                    .to_string();
             } else {
                 source = FpsSourceState::NoFrames;
                 source_detail = "Waiting for a game window.".to_string();
             }
+        } else if rt.etw_access_denied {
+            source = FpsSourceState::Error;
+            source_detail = rt.last_worker_error.clone().unwrap_or_else(|| {
+                "ETW access denied. Add your account to Performance Log Users or see Overlay > Telemetry."
+                    .to_string()
+            });
         } else if let Some(ref pm_path) = pm {
             let can_start = rt.worker.is_none() && rt.worker_cooldown.is_none_or(|t| now >= t);
             if can_start {
@@ -2921,6 +3599,13 @@ mod win {
                         let last_note = rt.worker_notes.last().cloned().unwrap_or_default();
                         stop_worker(rt);
                         if had_err {
+                            let low_note = last_note.to_ascii_lowercase();
+                            if low_note.contains("access is denied")
+                                || low_note.contains("performance log users")
+                                || low_note.contains("administrator")
+                            {
+                                rt.etw_access_denied = true;
+                            }
                             let detail = if !last_note.is_empty() {
                                 format!("PresentMon: {}", last_note)
                             } else if code != 0 {
@@ -3005,7 +3690,7 @@ mod win {
         } else if metrics.fps <= 0.0 && metrics.sample_count > 0 {
             source = FpsSourceState::NoFrames;
             source_detail = format!(
-                "No new frames in the last 1.5 s ({}). Focus the game.",
+                "No new frames in the last 3.5 s ({}). Focus the game.",
                 if exe.is_empty() { "game window" } else { &exe }
             );
         }
@@ -3014,6 +3699,7 @@ mod win {
         let status = OverlayStatus {
             visible: true,
             hotkey_ok: rt.hotkey_registered,
+            etw_access_denied: rt.etw_access_denied,
             source,
             source_detail,
             presentmon_path: pm_display,
@@ -3021,6 +3707,8 @@ mod win {
             target_exe: exe,
             target_pid: pid,
             tracked_game,
+            session_started_epoch: snap.target.as_ref().and_then(|t| t.session_started_epoch),
+            pinned_note: snap.target.as_ref().and_then(|t| t.pinned_note.clone()),
             metrics,
             tech: rt.tech.clone(),
             live_tips: live_tips.clone(),
@@ -3039,7 +3727,7 @@ mod win {
             text: snap.text,
             muted: snap.muted,
         };
-        let pool = build_tip_pool(&live_tips, &snap.tips);
+        let pool = build_tip_pool_with_hotkey(&live_tips, &snap.tips, &snap.config.hotkey);
         let rotate = snap.config.tips_rotate_secs.clamp(3, 120) as u64;
         let slot = ((now - rt.tips_started).as_secs() / rotate) as usize;
         let content = compose_hud(
@@ -3052,7 +3740,7 @@ mod win {
             slot,
         );
 
-        let dpi = dpi_scale_for_hwnd(target_hwnd);
+        let dpi = dpi_scale_for_hwnd(target_hwnd, mon_rect);
         let draw_sig = compute_hud_signature(&content, mon_rect, dpi);
         let sig_changed = draw_sig != rt.last_draw_sig;
         let elapsed_ok = rt
@@ -3062,7 +3750,9 @@ mod win {
         if need_draw {
             rt.last_draw = Some(now);
             rt.last_draw_sig = draw_sig;
-            if let Some((x, y, w, h)) = unsafe { paint_and_show(hwnd, &content, mon_rect, dpi) } {
+            if let Some((x, y, w, h)) =
+                unsafe { paint_and_show(hwnd, &content, mon_rect, dpi, &mut rt.font_cache) }
+            {
                 rt.last_geometry = (x, y, w, h);
             }
             if !rt.visible {
@@ -3071,8 +3761,9 @@ mod win {
                 }
                 rt.visible = true;
             }
-            rt.last_topmost_assert = now;
-        } else if rt.visible && rt.last_topmost_assert.elapsed() >= Duration::from_secs(2) {
+        }
+        // Decoupled topmost assertion every 2 s even while live frames draw at 10 Hz.
+        if rt.visible && rt.last_topmost_assert.elapsed() >= Duration::from_secs(2) {
             unsafe {
                 SetWindowPos(
                     hwnd,
@@ -3083,15 +3774,59 @@ mod win {
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
+                if rt.crosshair_visible && !ch_hwnd.is_null() {
+                    SetWindowPos(
+                        ch_hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
             }
             rt.last_topmost_assert = now;
+        }
+        // Opt-in click-through custom crosshair window (OFF by default).
+        if !ch_hwnd.is_null() {
+            let ch_cfg = &snap.config.crosshair;
+            let show_ch = rt.visible && snap.config.enabled && ch_cfg.enabled;
+            if show_ch {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (ch_cfg.style as u8).hash(&mut h);
+                ch_cfg.size.to_bits().hash(&mut h);
+                ch_cfg.thickness.to_bits().hash(&mut h);
+                ch_cfg.gap.to_bits().hash(&mut h);
+                ch_cfg.opacity.to_bits().hash(&mut h);
+                ch_cfg.color.hash(&mut h);
+                ch_cfg.outline.hash(&mut h);
+                (mon_rect.left, mon_rect.top, mon_rect.right, mon_rect.bottom).hash(&mut h);
+                (dpi * 100.0).round().to_bits().hash(&mut h);
+                let sig = h.finish();
+                if sig != rt.last_crosshair_sig || !rt.crosshair_visible {
+                    rt.last_crosshair_sig = sig;
+                    unsafe {
+                        paint_crosshair(ch_hwnd, ch_cfg, mon_rect, dpi);
+                        if !rt.crosshair_visible {
+                            ShowWindow(ch_hwnd, SW_SHOWNOACTIVATE);
+                            rt.crosshair_visible = true;
+                        }
+                    }
+                }
+            } else if rt.crosshair_visible {
+                unsafe {
+                    ShowWindow(ch_hwnd, SW_HIDE);
+                }
+                rt.crosshair_visible = false;
+            }
         }
         write_status(shared, rt, status);
     }
 
     // ---------- GDI HUD drawing ----------
 
-    unsafe fn make_font(px: f32, weight: i32, face: &str) -> HFONT {
+    unsafe fn make_font(px: f32, weight: i32, face: &str, quality: u8) -> HFONT {
         let face_w = wide(face);
         let height = -(px.round().max(6.0) as i32);
         unsafe {
@@ -3107,7 +3842,7 @@ mod win {
                 DEFAULT_CHARSET as u32,
                 OUT_DEFAULT_PRECIS as u32,
                 CLIP_DEFAULT_PRECIS as u32,
-                CLEARTYPE_QUALITY as u32,
+                quality as u32,
                 (DEFAULT_PITCH | FF_DONTCARE) as u32,
                 face_w.as_ptr(),
             )
@@ -3219,6 +3954,12 @@ mod win {
         c.flags.width_logical.to_bits().hash(&mut h);
         c.flags.font_scale.to_bits().hash(&mut h);
         c.flags.fps.hash(&mut h);
+        c.flags.horizontal_strip.hash(&mut h);
+        for (lbl, val, tone) in &c.strip_items {
+            lbl.hash(&mut h);
+            val.hash(&mut h);
+            (*tone as u8).hash(&mut h);
+        }
         (mon.left, mon.top, mon.right, mon.bottom).hash(&mut h);
         (dpi * 100.0).round().to_bits().hash(&mut h);
         for b in &c.blocks {
@@ -3254,9 +3995,34 @@ mod win {
         h.finish()
     }
 
-    fn dpi_scale_for_hwnd(target_hwnd: HWND) -> f32 {
+    fn dpi_scale_for_hwnd(target_hwnd: HWND, mon_rect: RECT) -> f32 {
+        type GetDpiForMonitorFn =
+            unsafe extern "system" fn(HMONITOR, u32, *mut u32, *mut u32) -> i32;
         type GetDpiForWindowFn = unsafe extern "system" fn(HWND) -> u32;
         unsafe {
+            // 1. Prefer GetDpiForMonitor (shcore.dll) for exact per-monitor DPI scaling.
+            let shcore_name = wide("shcore.dll");
+            let shcore = LoadLibraryW(shcore_name.as_ptr());
+            if !shcore.is_null()
+                && let Some(p) = GetProcAddress(shcore, c"GetDpiForMonitor".as_ptr().cast())
+            {
+                let f: GetDpiForMonitorFn = std::mem::transmute(p);
+                let mon = MonitorFromPoint(
+                    POINT {
+                        x: (mon_rect.left + mon_rect.right) / 2,
+                        y: (mon_rect.top + mon_rect.bottom) / 2,
+                    },
+                    windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+                );
+                if !mon.is_null() {
+                    let mut dpi_x: u32 = 0;
+                    let mut dpi_y: u32 = 0;
+                    if f(mon, 0, &mut dpi_x, &mut dpi_y) == 0 && dpi_x > 0 {
+                        return (dpi_x as f32 / 96.0).clamp(0.75, 3.0);
+                    }
+                }
+            }
+            // 2. Fallback to GetDpiForWindow (user32.dll).
             let hwnd = if !target_hwnd.is_null() {
                 target_hwnd
             } else {
@@ -3276,6 +4042,7 @@ mod win {
                     }
                 }
             }
+            // 3. Fallback to system DC LOGPIXELSX.
             let dc = GetDC(std::ptr::null_mut());
             if dc.is_null() {
                 return 1.0;
@@ -3287,6 +4054,176 @@ mod win {
             } else {
                 1.0
             }
+        }
+    }
+
+    unsafe fn paint_crosshair(
+        hwnd: HWND,
+        cfg: &crate::models::OverlayCrosshairConfig,
+        mon: RECT,
+        dpi: f32,
+    ) {
+        let half_px = ((cfg.size + cfg.gap + cfg.thickness + 6.0) * dpi).ceil() as i32;
+        let dim = (half_px * 2 + 1).clamp(17, 161);
+        let cx = dim as f32 * 0.5;
+        let cy = dim as f32 * 0.5;
+        let size = cfg.size * dpi;
+        let thick = (cfg.thickness * dpi).max(1.0);
+        let gap = cfg.gap * dpi;
+        let op = cfg.opacity.clamp(0.1, 1.0);
+
+        let mut pixels = vec![0u32; (dim as usize) * (dim as usize)];
+        let stride = dim as usize;
+        let put = |buf: &mut [u32], x: i32, y: i32, col: [u8; 3], alpha: f32| {
+            if x >= 0 && y >= 0 && x < dim && y < dim {
+                let a = (alpha * op).clamp(0.0, 1.0);
+                let idx = y as usize * stride + x as usize;
+                let dst = buf[idx];
+                let da = ((dst >> 24) & 0xFF) as f32 / 255.0;
+                let dr = ((dst >> 16) & 0xFF) as f32;
+                let dg = ((dst >> 8) & 0xFF) as f32;
+                let db = (dst & 0xFF) as f32;
+                let out_a = (a + da * (1.0 - a)).clamp(0.0, 1.0);
+                let nr = (col[0] as f32 * a + dr * (1.0 - a)).round().clamp(0.0, 255.0) as u32;
+                let ng = (col[1] as f32 * a + dg * (1.0 - a)).round().clamp(0.0, 255.0) as u32;
+                let nb = (col[2] as f32 * a + db * (1.0 - a)).round().clamp(0.0, 255.0) as u32;
+                let na = (out_a * 255.0).round().clamp(0.0, 255.0) as u32;
+                buf[idx] = nb | (ng << 8) | (nr << 16) | (na << 24);
+            }
+        };
+
+        let draw_bar = |buf: &mut [u32], x0: f32, y0: f32, x1: f32, y1: f32, col: [u8; 3], pad: f32| {
+            let ix0 = (x0 - pad).floor() as i32;
+            let iy0 = (y0 - pad).floor() as i32;
+            let ix1 = (x1 + pad).ceil() as i32;
+            let iy1 = (y1 + pad).ceil() as i32;
+            for py in iy0..=iy1 {
+                for px in ix0..=ix1 {
+                    put(buf, px, py, col, 1.0);
+                }
+            }
+        };
+
+        let draw_dot = |buf: &mut [u32], r: f32, col: [u8; 3]| {
+            let bound = r.ceil() as i32 + 1;
+            let ci = cx.floor() as i32;
+            let cj = cy.floor() as i32;
+            for py in (cj - bound)..=(cj + bound) {
+                for px in (ci - bound)..=(ci + bound) {
+                    let dx = px as f32 + 0.5 - cx;
+                    let dy = py as f32 + 0.5 - cy;
+                    let cov = (r + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        put(buf, px, py, col, cov);
+                    }
+                }
+            }
+        };
+
+        let ht = thick * 0.5;
+        let pass = |buf: &mut [u32], col: [u8; 3], pad: f32| {
+            use crate::models::CrosshairStyle;
+            match cfg.style {
+                CrosshairStyle::Dot => draw_dot(buf, (thick * 0.85).max(1.5) + pad, col),
+                CrosshairStyle::CircleDot => {
+                    let rad = size.max(4.0);
+                    let bound = (rad + thick + pad).ceil() as i32 + 2;
+                    let ci = cx.floor() as i32;
+                    let cj = cy.floor() as i32;
+                    for py in (cj - bound)..=(cj + bound) {
+                        for px in (ci - bound)..=(ci + bound) {
+                            let dx = px as f32 + 0.5 - cx;
+                            let dy = py as f32 + 0.5 - cy;
+                            let d = ((dx * dx + dy * dy).sqrt() - rad).abs();
+                            let cov = (ht + pad + 0.5 - d).clamp(0.0, 1.0);
+                            if cov > 0.0 {
+                                put(buf, px, py, col, cov);
+                            }
+                        }
+                    }
+                    draw_dot(buf, (thick * 0.6).max(1.2) + pad, col);
+                }
+                CrosshairStyle::Cross | CrosshairStyle::TCross => {
+                    draw_bar(buf, cx - gap - size, cy - ht, cx - gap, cy + ht, col, pad);
+                    draw_bar(buf, cx + gap, cy - ht, cx + gap + size, cy + ht, col, pad);
+                    draw_bar(buf, cx - ht, cy + gap, cx + ht, cy + gap + size, col, pad);
+                    if cfg.style == CrosshairStyle::Cross {
+                        draw_bar(buf, cx - ht, cy - gap - size, cx + ht, cy - gap, col, pad);
+                    }
+                }
+            }
+        };
+        if cfg.outline {
+            pass(&mut pixels, [0, 0, 0], 1.0);
+        }
+        pass(&mut pixels, cfg.color, 0.0);
+
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: dim,
+                    biHeight: -dim,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed()],
+            };
+            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(
+                screen_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                std::ptr::null_mut(),
+                0,
+            );
+            if !bmp.is_null() && !bits_ptr.is_null() {
+                let old_bmp = SelectObject(mem_dc, bmp);
+                std::ptr::copy_nonoverlapping(
+                    pixels.as_ptr(),
+                    bits_ptr as *mut u32,
+                    pixels.len(),
+                );
+                let mon_cx = (mon.left + mon.right) / 2;
+                let mon_cy = (mon.top + mon.bottom) / 2;
+                let pt_dst = POINT {
+                    x: mon_cx - dim / 2,
+                    y: mon_cy - dim / 2,
+                };
+                let pt_src = POINT { x: 0, y: 0 };
+                let sz = SIZE { cx: dim, cy: dim };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                UpdateLayeredWindow(
+                    hwnd, screen_dc, &pt_dst, &sz, mem_dc, &pt_src, 0, &blend, ULW_ALPHA,
+                );
+                SelectObject(mem_dc, old_bmp);
+                DeleteObject(bmp);
+            } else if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
         }
     }
 
@@ -3502,8 +4439,32 @@ mod win {
         c: &HudContent,
         mon: RECT,
         dpi: f32,
+        font_cache: &mut Option<FontSet>,
     ) -> Option<(i32, i32, i32, i32)> {
         let scale = (c.user_scale * c.flags.font_scale * dpi).clamp(0.6, 4.0);
+        let scale_q = (scale * 100.0).round() as u32;
+        let translucent = c.opacity < 0.98;
+        if font_cache
+            .as_ref()
+            .is_none_or(|fc| fc.scale_q != scale_q || fc.translucent != translucent)
+        {
+            *font_cache = Some(unsafe { FontSet::new(scale, translucent) });
+        }
+        let fonts = font_cache.as_ref()?;
+        let font_header = fonts.header;
+        let font_game = fonts.game;
+        let font_fps = fonts.fps;
+        let font_unit = fonts.unit;
+        let font_badge = fonts.badge;
+        let font_label = fonts.label;
+        let font_value = fonts.value;
+        let font_small = fonts.small;
+        let font_tip = fonts.tip;
+        let font_graph_lbl = fonts.graph_lbl;
+
+        if c.flags.horizontal_strip && !c.strip_items.is_empty() {
+            return unsafe { paint_strip_and_show(hwnd, c, mon, dpi, scale, fonts) };
+        }
 
         let pad = (14.0 * scale).round() as i32;
         let gap = ((7.0 * scale).round() as i32).max(3);
@@ -3530,16 +4491,10 @@ mod win {
                 return None;
             }
             let measure_dc = CreateCompatibleDC(screen_dc);
-            let font_header = make_font(f_header, 700, "Segoe UI");
-            let font_game = make_font(f_game, 600, "Segoe UI");
-            let font_fps = make_font(f_fps, 700, "Segoe UI");
-            let font_unit = make_font(f_unit, 600, "Segoe UI");
-            let font_badge = make_font(f_badge, 700, "Segoe UI");
-            let font_label = make_font(f_row, 400, "Segoe UI");
-            let font_value = make_font(f_row, 600, "Segoe UI");
-            let font_small = make_font(f_small, 400, "Segoe UI");
-            let font_tip = make_font(f_tip, 400, "Segoe UI");
-            let font_graph_lbl = make_font(f_graph_lbl, 700, "Segoe UI");
+            if measure_dc.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return None;
+            }
 
             // Pre-wrap tips using the measure DC.
             let tip_indent = (9.0 * scale).round() as i32;
@@ -3584,9 +4539,17 @@ mod win {
                         ch += gap + 2;
                     }
                     HudBlock::Tips(_) => {
-                        let lines = wrapped_tips.get(&bi);
-                        let n = lines.map(|l| l.len()).unwrap_or(0) as i32;
-                        ch += cell(f_graph_lbl) + 3 + n * tip_line_h + gap;
+                        let mut th = 0i32;
+                        if let Some(lines) = wrapped_tips.get(&bi) {
+                            for l in lines {
+                                th += if l.is_empty() {
+                                    tip_line_h / 2
+                                } else {
+                                    tip_line_h
+                                };
+                            }
+                        }
+                        ch += cell(f_graph_lbl) + 3 + th + gap;
                     }
                 }
             }
@@ -3619,6 +4582,11 @@ mod win {
             };
             let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
             let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                DeleteDC(measure_dc);
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return None;
+            }
             let bmp = CreateDIBSection(
                 screen_dc,
                 &bmi,
@@ -3632,16 +4600,6 @@ mod win {
                     DeleteObject(bmp);
                 }
                 DeleteDC(mem_dc);
-                DeleteObject(font_header);
-                DeleteObject(font_game);
-                DeleteObject(font_fps);
-                DeleteObject(font_unit);
-                DeleteObject(font_badge);
-                DeleteObject(font_label);
-                DeleteObject(font_value);
-                DeleteObject(font_small);
-                DeleteObject(font_tip);
-                DeleteObject(font_graph_lbl);
                 DeleteDC(measure_dc);
                 ReleaseDC(std::ptr::null_mut(), screen_dc);
                 return None;
@@ -4076,6 +5034,9 @@ mod win {
                 );
             }
 
+            // Flush GDI text commands before touching the DIB pixel buffer directly in Step 4.
+            GdiFlush();
+
             // Step 4: Apply SDF rounded-corner clip, AA border, subtle inner top highlight,
             // soft drop shadow, and premultiplied BGRA alpha in a single pass.
             let card_cx = ox_card as f32 + card_w as f32 * 0.5;
@@ -4160,9 +5121,14 @@ mod win {
             }
 
             // Anchor the *visible card edge* (ignoring shadow padding) to monitor corner,
-            // then clamp so the card never disappears off-screen.
-            let ox = c.offset_x;
-            let oy = c.offset_y;
+            // scaling offsets by DPI for anchored corners.
+            let (ox, oy) = match c.anchor {
+                OverlayAnchor::Custom => (c.offset_x.clamp(0, 3840), c.offset_y.clamp(0, 3840)),
+                _ => (
+                    (c.offset_x as f32 * dpi).round() as i32,
+                    (c.offset_y as f32 * dpi).round() as i32,
+                ),
+            };
             let (raw_cx, raw_cy) = match c.anchor {
                 OverlayAnchor::TopLeft => (mon.left + ox, mon.top + oy),
                 OverlayAnchor::TopRight => (mon.right - card_w - ox, mon.top + oy),
@@ -4195,19 +5161,229 @@ mod win {
             SelectObject(mem_dc, old_bmp);
             DeleteObject(bmp);
             DeleteDC(mem_dc);
-            DeleteObject(font_header);
-            DeleteObject(font_game);
-            DeleteObject(font_fps);
-            DeleteObject(font_unit);
-            DeleteObject(font_badge);
-            DeleteObject(font_label);
-            DeleteObject(font_value);
-            DeleteObject(font_small);
-            DeleteObject(font_tip);
-            DeleteObject(font_graph_lbl);
             DeleteDC(measure_dc);
             ReleaseDC(std::ptr::null_mut(), screen_dc);
 
+            Some((card_x, card_y, card_w, card_h))
+        }
+    }
+
+    unsafe fn paint_strip_and_show(
+        hwnd: HWND,
+        c: &HudContent,
+        mon: RECT,
+        dpi: f32,
+        scale: f32,
+        fonts: &FontSet,
+    ) -> Option<(i32, i32, i32, i32)> {
+        let pad_x = (12.0 * scale).round() as i32;
+        let pad_y = (7.0 * scale).round() as i32;
+        let seg_gap = (12.0 * scale).round() as i32;
+        let dot_r = (3.2 * scale).max(2.5);
+        let shadow_pad = (8.0 * scale).round().clamp(5.0, 16.0) as i32;
+        let card_h = (30.0 * scale).round().max(24.0) as i32;
+        let radius = (card_h as f32 * 0.45).round();
+
+        unsafe {
+            let screen_dc = GetDC(std::ptr::null_mut());
+            if screen_dc.is_null() {
+                return None;
+            }
+            let measure_dc = CreateCompatibleDC(screen_dc);
+            if measure_dc.is_null() {
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return None;
+            }
+            let mut segs: Vec<(i32, i32, &str, &str, [u8; 3])> = Vec::with_capacity(c.strip_items.len());
+            let mut inner_w = (dot_r * 2.0 + 8.0 * scale).round() as i32;
+            for (i, (lbl, val, tone)) in c.strip_items.iter().enumerate() {
+                if i > 0 {
+                    inner_w += seg_gap;
+                }
+                let lw = text_width(measure_dc, fonts.graph_lbl, lbl);
+                let vw = text_width(measure_dc, fonts.value, val);
+                segs.push((lw, vw, lbl.as_str(), val.as_str(), tone_color(*tone, &c.palette)));
+                inner_w += lw + (4.0 * scale).round() as i32 + vw;
+            }
+            let card_w = (inner_w + pad_x * 2).min((mon.right - mon.left - 16).max(120));
+            let win_w = card_w + shadow_pad * 2;
+            let win_h = card_h + shadow_pad * 2;
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                DeleteDC(measure_dc);
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: win_w,
+                    biHeight: -win_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed()],
+            };
+            let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(
+                screen_dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                std::ptr::null_mut(),
+                0,
+            );
+            if bmp.is_null() || bits_ptr.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
+                DeleteDC(mem_dc);
+                DeleteDC(measure_dc);
+                ReleaseDC(std::ptr::null_mut(), screen_dc);
+                return None;
+            }
+            let old_bmp = SelectObject(mem_dc, bmp);
+            let pixels = std::slice::from_raw_parts_mut(
+                bits_ptr as *mut u32,
+                (win_w as usize) * (win_h as usize),
+            );
+            pixels.fill(0);
+            let stride = win_w as usize;
+            let buf_h = win_h as usize;
+            let bg_col = pack_rgb(mix(c.palette.bg, [255, 255, 255], 0.03));
+            for py in 0..card_h {
+                let row = (shadow_pad + py) as usize * stride + shadow_pad as usize;
+                for px in 0..card_w as usize {
+                    pixels[row + px] = bg_col;
+                }
+            }
+            let status_rgb = match c.status_state {
+                FpsSourceState::Live => [106, 240, 178],
+                FpsSourceState::Starting
+                | FpsSourceState::NoFrames
+                | FpsSourceState::NotInstalled => [246, 198, 86],
+                FpsSourceState::Error => [246, 108, 108],
+                FpsSourceState::Idle => c.palette.muted,
+            };
+            draw_glow_dot(
+                pixels,
+                stride,
+                buf_h,
+                shadow_pad as f32 + pad_x as f32 + dot_r,
+                shadow_pad as f32 + card_h as f32 * 0.5,
+                dot_r,
+                status_rgb,
+                c.status_state == FpsSourceState::Live,
+            );
+
+            SetBkMode(mem_dc, TRANSPARENT as i32);
+            let mut x = shadow_pad + pad_x + (dot_r * 2.0 + 8.0 * scale).round() as i32;
+            let ty = shadow_pad;
+            let th = card_h;
+            let muted_c = colorref(c.palette.muted);
+            for (i, (lw, vw, lbl, val, col)) in segs.into_iter().enumerate() {
+                if i > 0 {
+                    fill_rect_rgb(
+                        pixels,
+                        stride,
+                        buf_h,
+                        x + seg_gap / 2,
+                        shadow_pad + pad_y,
+                        1,
+                        (card_h - pad_y * 2).max(6),
+                        c.palette.muted,
+                        0.28,
+                    );
+                    x += seg_gap;
+                }
+                draw_text(mem_dc, lbl, x, ty, lw + 2, th, fonts.graph_lbl, muted_c, DT_LEFT);
+                x += lw + (4.0 * scale).round() as i32;
+                draw_text(mem_dc, val, x, ty, vw + 2, th, fonts.value, colorref(col), DT_LEFT);
+                x += vw;
+            }
+            GdiFlush();
+
+            let card_cx = shadow_pad as f32 + card_w as f32 * 0.5;
+            let card_cy = shadow_pad as f32 + card_h as f32 * 0.5;
+            let hw = card_w as f32 * 0.5;
+            let hh = card_h as f32 * 0.5;
+            let user_op = c.opacity.clamp(0.4, 1.0);
+            let border_col = mix(c.palette.accent, c.palette.bg, 0.42);
+            for py in 0..win_h {
+                let fy = py as f32 + 0.5;
+                let row = py as usize * stride;
+                for px in 0..win_w {
+                    let fx = px as f32 + 0.5;
+                    let d = rounded_rect_sdf(fx, fy, card_cx, card_cy, hw, hh, radius);
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    let p = &mut pixels[row + px as usize];
+                    if cov <= 0.001 {
+                        *p = 0;
+                        continue;
+                    }
+                    let mut b = (*p & 0xFF) as f32;
+                    let mut g = ((*p >> 8) & 0xFF) as f32;
+                    let mut r = ((*p >> 16) & 0xFF) as f32;
+                    if d > -1.4 {
+                        let ring = (1.0 - (d + 0.5).abs() * 1.1).clamp(0.0, 1.0) * 0.55;
+                        r = r * (1.0 - ring) + border_col[0] as f32 * ring;
+                        g = g * (1.0 - ring) + border_col[1] as f32 * ring;
+                        b = b * (1.0 - ring) + border_col[2] as f32 * ring;
+                    }
+                    let a = cov * user_op;
+                    *p = ((b * a).round() as u32)
+                        | (((g * a).round() as u32) << 8)
+                        | (((r * a).round() as u32) << 16)
+                        | (((a * 255.0).round() as u32) << 24);
+                }
+            }
+
+            let (ox, oy) = match c.anchor {
+                OverlayAnchor::Custom => (c.offset_x.clamp(0, 3840), c.offset_y.clamp(0, 3840)),
+                _ => (
+                    (c.offset_x as f32 * dpi).round() as i32,
+                    (c.offset_y as f32 * dpi).round() as i32,
+                ),
+            };
+            let (raw_cx, raw_cy) = match c.anchor {
+                OverlayAnchor::TopLeft => (mon.left + ox, mon.top + oy),
+                OverlayAnchor::TopRight => (mon.right - card_w - ox, mon.top + oy),
+                OverlayAnchor::BottomLeft => (mon.left + ox, mon.bottom - card_h - oy),
+                OverlayAnchor::BottomRight => (mon.right - card_w - ox, mon.bottom - card_h - oy),
+                OverlayAnchor::Custom => (mon.left + ox, mon.top + oy),
+            };
+            let (card_x, card_y) = clamp_overlay_rect(
+                raw_cx, raw_cy, card_w, card_h, mon.left, mon.top, mon.right, mon.bottom,
+            );
+            let pt_dst = POINT {
+                x: card_x - shadow_pad,
+                y: card_y - shadow_pad,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let sz = SIZE {
+                cx: win_w,
+                cy: win_h,
+            };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd, screen_dc, &pt_dst, &sz, mem_dc, &pt_src, 0, &blend, ULW_ALPHA,
+            );
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            DeleteDC(measure_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
             Some((card_x, card_y, card_w, card_h))
         }
     }
@@ -4344,6 +5520,7 @@ mod tests {
             display_h: 1440,
             refresh_hz: 60,
             os: "Windows 11 Pro 25H2".to_string(),
+            ..Default::default()
         }
     }
 
@@ -4919,6 +6096,11 @@ mod tests {
         cfg.custom.show_present_mode = false;
         cfg.custom.show_hardware = false;
         cfg.custom.show_tips = false;
+        cfg.custom.show_cpu_gpu = false;
+        cfg.custom.show_vram_ram = false;
+        cfg.custom.show_clock = false;
+        cfg.custom.show_session_timer = false;
+        cfg.custom.show_pinned_note = false;
         let empty = compose_hud(&cfg, palette.accent, &palette, &hw, &status, &pool, 0);
         assert!(empty.blocks.is_empty());
         assert!(!empty.flags.fps);
@@ -5084,6 +6266,7 @@ mod tests {
             appid: Some("1091500".to_string()),
             drive: "C:".to_string(),
             install_dir: r"C:\Steam\steamapps\common\Cyberpunk 2077".to_string(),
+            ..Default::default()
         };
         assert!(!match_target_foreground(
             &t,
@@ -5163,5 +6346,80 @@ mod tests {
         assert_eq!(AppLanguage::English.steam_api_name(), "english");
         let cfg: crate::models::AppConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(cfg.language, AppLanguage::English);
+    }
+
+    #[test]
+    fn strip_preset_and_crosshair_defaults_and_user_hotkey() {
+        let cfg = OverlayConfig {
+            preset: OverlayPreset::Strip,
+            hotkey: "Alt+Shift+F".to_string(),
+            ..Default::default()
+        };
+        assert!(
+            !cfg.crosshair.enabled,
+            "Custom crosshair must stay OFF by default"
+        );
+        let flags = effective_flags(&cfg);
+        assert!(flags.horizontal_strip);
+        assert!(flags.fps && flags.cpu_gpu && flags.clock);
+
+        let mut hw = test_hw();
+        hw.cpu_usage_pct = Some(42.0);
+        hw.gpu_usage_pct = Some(88.0);
+        hw.vram_used_gb = Some(6.4);
+        let hud = compose_hud(
+            &cfg,
+            [136, 192, 208],
+            &test_palette(),
+            &hw,
+            &test_status(),
+            &[],
+            0,
+        );
+        assert!(!hud.strip_items.is_empty());
+        assert!(hud.strip_items.iter().any(|(k, _, _)| k == "FPS"));
+        assert!(hud.strip_items.iter().any(|(k, _, _)| k == "GPU"));
+        assert!(hud.strip_items.iter().any(|(k, _, _)| k == "CPU"));
+        assert!(hud.footer.contains("Alt+Shift+F"));
+
+        let pool = build_tip_pool_with_hotkey(&[], &[], "Alt+Shift+F");
+        assert!(pool.iter().any(|t| t.contains("Alt+Shift+F")));
+    }
+
+    #[test]
+    fn module_classifier_streamline_fsr31_and_fg_false_positive_guard() {
+        let names = vec![
+            "sl.dlss_g.dll".to_string(),
+            "sl.dlss.dll".to_string(),
+            "amd_fidelityfx_dx12.dll".to_string(),
+            "my_custom_framegeneration_helper.dll".to_string(),
+        ];
+        let cls = classify_module_names(&names);
+        assert!(cls.upscalers.iter().any(|s| s == "NVIDIA DLSS"));
+        assert!(cls.upscalers.iter().any(|s| s == "AMD FSR 3.1"));
+        assert!(
+            cls.frame_gen
+                .iter()
+                .any(|s| s == "NVIDIA DLSS Frame Generation")
+        );
+        assert!(
+            !cls.frame_gen.iter().any(|s| s == "AMD FSR Frame Generation"),
+            "generic framegeneration DLL must not false-positive as AMD FSR FG"
+        );
+    }
+
+    #[test]
+    fn fg_row_with_na_frametime_falls_back_to_display_change() {
+        let header = parse_csv_header(
+            "Application,ProcessID,PresentMode,FrameType,MsBetweenPresents,MsBetweenDisplayChange",
+        )
+        .unwrap();
+        let row = parse_present_row(
+            &header,
+            "game.exe,100,Hardware: Independent Flip,NVIDIA DLSS-G,NA,8.2",
+        )
+        .expect("FG row with NA MsBetweenPresents should fall back to display change");
+        assert!((row.frame_time_ms.unwrap() - 8.2).abs() < 0.01);
+        assert!(is_generated_frame_type(&row.frame_type));
     }
 }

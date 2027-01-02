@@ -132,7 +132,7 @@ impl ParticleSystem {
 
         let speed = effects.particle_speed.clamp(0.05, 3.0);
         let style = effects.particle_style;
-        let clamped_dt = dt.min(0.08);
+        let clamped_dt = dt.clamp(0.0, 0.08);
 
         for i in 0..self.particles.len() {
             let mut p = self.particles[i];
@@ -183,7 +183,9 @@ impl ParticleSystem {
                     painter.circle_filled(drift, p.size, rgba(theme.text, 0.30 * twinkle));
                 }
                 ParticleStyle::Sparks => {
-                    let tail = pos - egui::Vec2::new(p.vx, p.vy) * 140.0;
+                    let vel_px = egui::Vec2::new(p.vx * rect.width(), p.vy * rect.height()) * speed;
+                    let len = vel_px.length().max(0.001);
+                    let tail = pos - (vel_px / len) * (len * 0.14).clamp(6.0, 26.0);
                     painter.line_segment(
                         [tail, pos],
                         Stroke::new(1.2, rgba(base_rgb, 0.52 * twinkle)),

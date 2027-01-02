@@ -14,6 +14,7 @@ pub enum DriveRadarAction {
     InspectGame(String),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_drive_radar_view(
     ui: &mut Ui,
     radar: &DriveRadarSnapshot,
@@ -21,6 +22,7 @@ pub fn render_drive_radar_view(
     games: &[GameEntry],
     selected_targets: &mut std::collections::HashMap<String, String>,
     active_relocate: Option<&RelocateProgress>,
+    vault_total_bytes: u64,
     theme: &ThemeConfig,
 ) -> DriveRadarAction {
     let mut action = DriveRadarAction::None;
@@ -36,11 +38,12 @@ pub fn render_drive_radar_view(
                 );
                 ui.label(
                     RichText::new(format!(
-                        "{} tracked across {} drives  ·  {} Dust Collectors ({} reclaimable)",
+                        "{} tracked across {} drives  ·  {} Dust Collectors ({} reclaimable)  ·  Save Vault: {} deduplicated",
                         format_bytes(radar.total_tracked_bytes),
                         radar.drives.len(),
                         radar.dust_collectors.len(),
-                        format_bytes(radar.dust_reclaimable_bytes)
+                        format_bytes(radar.dust_reclaimable_bytes),
+                        format_bytes(vault_total_bytes),
                     ))
                     .font(body_font(12.0))
                     .color(rgb(theme.text_muted)),
@@ -255,6 +258,13 @@ pub fn render_drive_radar_view(
             let target = selected_targets
                 .entry(g.id.clone())
                 .or_insert_with(|| other_drives[0].letter.clone());
+            if target.eq_ignore_ascii_case(&g.drive)
+                || !other_drives
+                    .iter()
+                    .any(|d| d.letter.eq_ignore_ascii_case(target))
+            {
+                *target = other_drives[0].letter.clone();
+            }
 
             egui::Frame::new()
                 .fill(rgba(theme.surface_elevated, 0.42))

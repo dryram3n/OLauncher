@@ -95,7 +95,10 @@ Options:\n  --silent, /S              Run without a window (install, update, or 
 }
 
 fn is_silent_flag(arg: &str) -> bool {
-    matches!(arg, "--silent" | "/S" | "/s" | "-silent")
+    matches!(
+        arg.to_ascii_lowercase().as_str(),
+        "--silent" | "/s" | "-silent"
+    )
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -128,7 +131,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 return Err("--dir needs a folder path.".to_string());
             }
             cli.dir = Some(value.clone());
-        } else if let Some(value) = arg.strip_prefix("--dir=") {
+        } else if lower.starts_with("--dir=") {
+            let value = &arg[6..];
             if value.trim().is_empty() {
                 return Err("--dir needs a folder path.".to_string());
             }
@@ -195,24 +199,30 @@ fn run_silent(cli: &Cli) -> Result<(), String> {
         _ => None,
     };
 
+    // Enforce downgrade protection whenever any newer OLauncher is already installed, even if --dir differs.
+    if let Some(found) = &existing
+        && relation(found.version.as_deref()) == Relation::InstalledNewer
+    {
+        let installed_text = found
+            .version
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        return Err(format!(
+            "A newer OLauncher ({installed_text}) is already installed at '{}'. Setup won't downgrade it. Run `olauncher-setup.exe --silent --uninstall` first if you really want to replace it.",
+            install_core::clean_path_string(&found.dir)
+        ));
+    }
+
     let (mode, dir, desktop, start_menu, startup) = match matching_existing {
         Some(found) => {
-            let installed_text = found
-                .version
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string());
             let mode = match relation(found.version.as_deref()) {
-                Relation::InstalledNewer => {
-                    return Err(format!(
-                        "A newer OLauncher ({installed_text}) is already installed at '{}'. Setup won't downgrade it. Run `olauncher-setup.exe --silent --uninstall` first if you really want to replace it.",
-                        install_core::clean_path_string(&found.dir)
-                    ));
-                }
                 Relation::SetupNewer => InstallMode::Update,
                 Relation::Same | Relation::Unknown => InstallMode::Repair,
+                Relation::InstalledNewer => unreachable!(),
             };
-            let desktop = found.desktop_shortcut && !cli.no_desktop;
-            let start_menu = found.start_menu_shortcut && !cli.no_start_menu;
+            let desktop = (mode == InstallMode::Repair || found.desktop_shortcut) && !cli.no_desktop;
+            let start_menu =
+                (mode == InstallMode::Repair || found.start_menu_shortcut) && !cli.no_start_menu;
             let startup = if cli.startup {
                 true
             } else {
@@ -553,27 +563,66 @@ fn perform_install(job: &InstallJob, reporter: &Reporter<'_>) -> Result<Outcome,
     }
     file.flush()
         .and_then(|_| file.sync_all())
-        .map_err(|e| format!("Couldn't finish writing OLauncher files: {e}"))?;
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Couldn't finish writing OLauncher files: {e}")
+        })?;
     drop(file);
 
     reporter.step(3, 0.78);
     let bak = dir.join("olauncher.exe.bak");
     if bak.exists() {
-        let _ = fs::remove_file(&bak);
+        let _ = install_core::remove_file_retry(&bak, 8);
     }
     let had_existing = exe.exists();
     if had_existing {
-        fs::rename(&exe, &bak).map_err(|e| {
+        let mut moved = false;
+        let mut last_err = None;
+        for _ in 0..10 {
+            match fs::rename(&exe, &bak) {
+                Ok(()) => {
+                    moved = true;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+        }
+        if !moved {
             let _ = fs::remove_file(&tmp);
-            locked_error(&dir, "replace", &e)
-        })?;
+            return Err(locked_error(
+                &dir,
+                "replace",
+                &last_err.unwrap_or_else(|| std::io::Error::other("locked")),
+            ));
+        }
     }
-    if let Err(e) = fs::rename(&tmp, &exe) {
+    let mut swapped = false;
+    let mut swap_err = None;
+    for _ in 0..10 {
+        match fs::rename(&tmp, &exe) {
+            Ok(()) => {
+                swapped = true;
+                break;
+            }
+            Err(e) => {
+                swap_err = Some(e);
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+    }
+    if !swapped {
         if had_existing {
             let _ = fs::rename(&bak, &exe);
         }
         let _ = fs::remove_file(&tmp);
-        return Err(locked_error(&dir, "replace", &e));
+        return Err(locked_error(
+            &dir,
+            "replace",
+            &swap_err.unwrap_or_else(|| std::io::Error::other("locked")),
+        ));
     }
     let mut warnings: Vec<String> = Vec::new();
     if had_existing && !install_core::remove_file_retry(&bak, 8) {
@@ -658,6 +707,9 @@ fn perform_uninstall(
             "The recorded install location '{dir_text}' is not a folder, so there is nothing to remove there."
         ));
     }
+    if install_core::is_drive_root(&dir) {
+        return Err("Refused to uninstall from a drive root folder.".to_string());
+    }
     let exe = install_core::exe_path_in(&dir);
 
     let shortcuts_before = [
@@ -683,8 +735,16 @@ fn perform_uninstall(
     reporter.step(next_index, 0.58);
     let mut warnings: Vec<String> = Vec::new();
     install_core::cleanup_legacy_inno(&dir);
-    let manually_removed = install_core::remove_shortcuts_for_exe(&exe);
-    let removed_shortcuts = shortcuts_before.max(manually_removed);
+    let _ = install_core::remove_shortcuts_for_exe(&exe);
+    let shortcuts_after = [
+        install_core::desktop_shortcut_path(),
+        install_core::start_menu_shortcut_path(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|lnk| install_core::shortcut_targets_exe(lnk, &exe))
+    .count();
+    let removed_shortcuts = shortcuts_before.saturating_sub(shortcuts_after);
     install_core::remove_registry_for_install(&exe);
     install_core::remove_install_leftovers(&dir);
     if exe.exists() && !install_core::remove_file_retry(&exe, 12) {
@@ -791,6 +851,8 @@ struct SetupApp {
     progress: Option<ProgressState>,
     last_tick: Instant,
     should_close: bool,
+    cached_free_dir: String,
+    cached_free_bytes: Option<u64>,
 }
 
 const INSTALL_STEPS: [&str; 5] = [
@@ -832,6 +894,8 @@ impl SetupApp {
             progress: None,
             last_tick: Instant::now(),
             should_close: false,
+            cached_free_dir: String::new(),
+            cached_free_bytes: None,
         }
     }
 
@@ -1530,7 +1594,11 @@ impl SetupApp {
                     SETUP_VERSION,
                     install_core::format_size(PAYLOAD.len() as u64)
                 );
-                if let Some(free) = free_space_for_text(&self.form.dir_text) {
+                if self.cached_free_dir != self.form.dir_text {
+                    self.cached_free_dir = self.form.dir_text.clone();
+                    self.cached_free_bytes = free_space_for_text(&self.form.dir_text);
+                }
+                if let Some(free) = self.cached_free_bytes {
                     info.push_str(&format!(
                         "  ·  {} free on this drive",
                         install_core::format_size(free)

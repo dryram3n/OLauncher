@@ -74,13 +74,16 @@ pub fn scan_ea(drives: &[DriveInfo], excluded_drives: &[String]) -> (Vec<GameEnt
                 .to_string()
         });
         let exe_path = exe_rel
-            .map(|rel| resolve_ea_exe(&dir, &rel))
-            .filter(|p| p.exists())
+            .and_then(|rel| resolve_ea_exe(&dir, &rel))
+            .filter(|p| p.is_file())
             .map(|p| p.to_string_lossy().to_string());
 
         let launch = if let Some(ref cid) = content_id {
             LaunchAction::Uri {
-                uri: format!("origin2://game/launch?offerIds={cid}"),
+                uri: format!(
+                    "origin2://game/launch?offerIds={}",
+                    crate::launcher::url_encode_segment(cid)
+                ),
             }
         } else if let Some(ref exe) = exe_path {
             LaunchAction::Executable {
@@ -113,26 +116,57 @@ pub fn scan_ea(drives: &[DriveInfo], excluded_drives: &[String]) -> (Vec<GameEnt
     (games, owned_dirs)
 }
 
-fn resolve_ea_exe(dir: &Path, raw: &str) -> PathBuf {
+fn resolve_ea_exe(dir: &Path, raw: &str) -> Option<PathBuf> {
     let cleaned = raw
         .trim()
         .replace("[HKEY_LOCAL_MACHINE\\SOFTWARE\\EA Games\\", "")
         .replace('/', "\\");
-    if let Some(idx) = cleaned.find(']') {
-        let after = cleaned[idx + 1..].trim_start_matches('\\');
-        return dir.join(after);
+    let rel = if let Some(idx) = cleaned.find(']') {
+        cleaned[idx + 1..].trim_start_matches('\\')
+    } else {
+        cleaned.trim_start_matches('\\')
+    };
+    if rel.is_empty() || rel.contains("..") {
+        return None;
     }
-    dir.join(cleaned.trim_start_matches('\\'))
+    Some(dir.join(rel))
+}
+
+fn read_text_with_bom(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        Some(String::from_utf16_lossy(&u16s))
+    } else {
+        let s = String::from_utf8_lossy(&bytes);
+        Some(s.strip_prefix('\u{feff}').unwrap_or(&s).to_string())
+    }
 }
 
 fn parse_ea_installer_xml(path: &Path) -> (Option<String>, Option<String>, Option<String>) {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Some(raw) = read_text_with_bom(path) else {
         return (None, None, None);
     };
     let title = extract_xml_tag(&raw, "gameTitle")
         .or_else(|| extract_xml_tag(&raw, "gameTitle locale=\"en_US\""))
         .or_else(|| extract_xml_tag(&raw, "gameTitle locale=\"en_GB\""));
-    let exe = extract_xml_tag(&raw, "filePath");
+    // Prefer <filePath> inside <runtime>/<launcher> rather than <touchup> uninstaller entries
+    let exe = extract_xml_tag(&raw, "runtime")
+        .and_then(|rt| extract_xml_tag(&rt, "filePath"))
+        .or_else(|| extract_xml_tag(&raw, "filePath"));
     let content_id = extract_xml_tag(&raw, "contentID");
     (title, exe, content_id)
 }

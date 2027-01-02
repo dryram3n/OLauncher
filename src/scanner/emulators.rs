@@ -185,7 +185,34 @@ fn find_emulators(drives: &[DriveInfo]) -> HashMap<EmulatorKind, FoundEmulator> 
     found
 }
 
-fn build_emu_args(kind: EmulatorKind, rom_path: &str) -> Vec<String> {
+fn find_retroarch_core_dll(ra_root: &Path, ext: &str) -> Option<PathBuf> {
+    let candidates: &[&str] = match ext {
+        "nes" | "fds" => &["mesen_libretro.dll", "fceumm_libretro.dll", "nestopia_libretro.dll"],
+        "sfc" | "smc" => &["bsnes_libretro.dll", "snes9x_libretro.dll"],
+        "n64" | "z64" | "v64" => &["mupen64plus_next_libretro.dll", "parallel_n64_libretro.dll"],
+        "gba" => &["mgba_libretro.dll", "vba_next_libretro.dll"],
+        "gbc" | "gb" => &["gambatte_libretro.dll", "sameboy_libretro.dll", "mgba_libretro.dll"],
+        "nds" => &["melonds_libretro.dll", "desmume_libretro.dll"],
+        "md" | "gen" | "smd" => &["genesis_plus_gx_libretro.dll", "picodrive_libretro.dll"],
+        "chd" | "pbp" | "cue" => &["swanstation_libretro.dll", "beetle_psx_hw_libretro.dll", "pcsx_rearmed_libretro.dll"],
+        _ => return None,
+    };
+    let mut core_dirs = vec![ra_root.join("cores")];
+    if let Ok(app) = std::env::var("APPDATA") {
+        core_dirs.push(PathBuf::from(app).join("RetroArch").join("cores"));
+    }
+    for dir in core_dirs {
+        for name in candidates {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn build_emu_args(kind: EmulatorKind, rom_path: &str, emu_root: &Path, ext: &str) -> Vec<String> {
     match kind {
         EmulatorKind::Dolphin => vec!["-b".to_string(), "-e".to_string(), rom_path.to_string()],
         EmulatorKind::Pcsx2 => vec![
@@ -203,6 +230,13 @@ fn build_emu_args(kind: EmulatorKind, rom_path: &str) -> Vec<String> {
         EmulatorKind::Ppsspp => vec!["--fullscreen".to_string(), rom_path.to_string()],
         EmulatorKind::Cemu => vec!["-f".to_string(), "-g".to_string(), rom_path.to_string()],
         EmulatorKind::Rpcs3 => vec!["--no-gui".to_string(), rom_path.to_string()],
+        EmulatorKind::RetroArch => {
+            if let Some(core) = find_retroarch_core_dll(emu_root, ext) {
+                vec!["-L".to_string(), core.to_string_lossy().to_string(), rom_path.to_string()]
+            } else {
+                vec![rom_path.to_string()]
+            }
+        }
         _ => vec![rom_path.to_string()],
     }
 }
@@ -284,7 +318,9 @@ pub fn scan_emulators(
                     let Some(rom_path) = item.get("path").and_then(|v| v.as_str()) else {
                         continue;
                     };
-                    let rom_pb = PathBuf::from(rom_path);
+                    // RetroArch stores zipped ROMs as `archive.zip#inner.gba`; check the archive file itself.
+                    let archive_part = rom_path.split('#').next().unwrap_or(rom_path);
+                    let rom_pb = PathBuf::from(archive_part);
                     if !rom_pb.exists() || !seen_roms.insert(rom_path.to_lowercase()) {
                         continue;
                     }
@@ -297,14 +333,24 @@ pub fn scan_emulators(
                             rom_pb.file_stem().and_then(|s| s.to_str()).unwrap_or("ROM"),
                         )
                     });
-                    // Check local RetroArch Named_Boxarts thumbnail when available
+                    // Check local RetroArch Named_Boxarts thumbnail (sanitizing forbidden chars to '_')
                     let cover_path = raw_label.and_then(|lbl| {
                         let base_dir = pdir.parent()?;
+                        let safe_lbl: String = lbl
+                            .chars()
+                            .map(|c| {
+                                if matches!(c, '&' | '*' | '/' | ':' | '`' | '<' | '>' | '?' | '\\' | '|' | '"') {
+                                    '_'
+                                } else {
+                                    c
+                                }
+                            })
+                            .collect();
                         let thumb = base_dir
                             .join("thumbnails")
                             .join(&platform)
                             .join("Named_Boxarts")
-                            .join(format!("{lbl}.png"));
+                            .join(format!("{safe_lbl}.png"));
                         thumb.exists().then(|| thumb.to_string_lossy().to_string())
                     });
                     let core = item
@@ -349,26 +395,25 @@ pub fn scan_emulators(
     // 2. Scan common ROM folders across all drives if at least one emulator was found
     if !emus.is_empty() {
         let mut rom_roots = Vec::new();
+        let mut seen_roots = HashSet::new();
         for drive in drives {
             for rel in [
                 "ROMs",
-                "Roms",
                 "ISOs",
                 "Emulation\\roms",
                 "Emulators\\ROMs",
                 "Games\\ROMs",
-                "Games\\Roms",
                 "Games\\ISOs",
             ] {
                 let p = PathBuf::from(&drive.root).join(rel);
-                if p.is_dir() {
+                if p.is_dir() && seen_roots.insert(p.to_string_lossy().to_lowercase()) {
                     rom_roots.push(p);
                 }
             }
         }
         for custom in custom_roots {
             let p = PathBuf::from(custom);
-            if p.is_dir() {
+            if p.is_dir() && seen_roots.insert(p.to_string_lossy().to_lowercase()) {
                 rom_roots.push(p);
             }
         }
@@ -433,7 +478,7 @@ pub fn scan_emulators(
                 let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Game");
                 let title = clean_rom_title(stem);
                 let platform = infer_platform_from_path(p, default_tag);
-                let args = build_emu_args(*kind, &rom_str);
+                let args = build_emu_args(*kind, &rom_str, &emu.root, &ext);
 
                 games.push(GameEntry {
                     id: format!("emu_{}", fnv1a_hex(&rom_str.to_lowercase())),

@@ -17,6 +17,7 @@ const MAX_DOWNLOAD_BYTES: u64 = 12 * 1024 * 1024;
 pub enum ArtSlot {
     Cover,
     Hero,
+    Logo,
 }
 
 pub struct ArtRequest {
@@ -25,6 +26,7 @@ pub struct ArtRequest {
     pub exe_for_icon: Option<PathBuf>,
     pub slot: ArtSlot,
     pub cache_dir: PathBuf,
+    pub generation: u64,
 }
 
 pub struct ArtLoaded {
@@ -33,6 +35,7 @@ pub struct ArtLoaded {
     pub rgba: Vec<u8>,
     pub dominant_rgb: [u8; 3],
     pub extracted_icon_path: Option<String>,
+    pub generation: u64,
 }
 
 pub struct SgdbFetchResult {
@@ -54,6 +57,8 @@ pub struct ArtManager {
     sgdb_inflight: HashSet<String>,
     cache_dir: PathBuf,
     max_textures: usize,
+    generation: u64,
+    key_generations: HashMap<String, u64>,
     pub extracted_icons: HashMap<String, String>,
 }
 
@@ -87,7 +92,9 @@ impl ArtManager {
             sgdb_rx,
             sgdb_inflight: HashSet::new(),
             cache_dir,
-            max_textures: 96,
+            max_textures: 112,
+            generation: 1,
+            key_generations: HashMap::new(),
             extracted_icons: HashMap::new(),
         }
     }
@@ -115,18 +122,29 @@ impl ArtManager {
         }
         if !self.pending.contains(&key) && !self.failed.contains(&key) {
             self.pending.insert(key.clone());
+            let cur_gen = self.key_gen(&key);
             let _ = self.req_tx.send(ArtRequest {
                 key,
                 path: Some(path.to_path_buf()),
                 exe_for_icon: None,
                 slot: ArtSlot::Cover,
                 cache_dir: self.cache_dir.clone(),
+                generation: cur_gen,
             });
         }
         None
     }
 
+    fn key_gen(&self, key: &str) -> u64 {
+        self.key_generations
+            .get(key)
+            .copied()
+            .unwrap_or(self.generation)
+    }
+
     pub fn clear_memory_cache(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.key_generations.clear();
         self.textures.clear();
         self.lru.clear();
         self.pending.clear();
@@ -155,6 +173,10 @@ impl ArtManager {
         while uploaded < 4
             && let Ok(item) = self.res_rx.try_recv()
         {
+            // Ignore stale in-flight decodes from before clear_memory_cache / invalidate_game
+            if item.generation != self.key_gen(&item.key) {
+                continue;
+            }
             self.pending.remove(&item.key);
             if let Some(icon_path) = item.extracted_icon_path {
                 self.extracted_icons.insert(item.key.clone(), icon_path);
@@ -209,12 +231,14 @@ impl ArtManager {
                 .filter(|p| p.exists());
             if path.is_some() || exe.is_some() {
                 self.pending.insert(key.clone());
+                let cur_gen = self.key_gen(&key);
                 let _ = self.req_tx.send(ArtRequest {
                     key,
                     path,
                     exe_for_icon: exe,
                     slot: ArtSlot::Cover,
                     cache_dir: self.cache_dir.clone(),
+                    generation: cur_gen,
                 });
             } else {
                 self.failed.insert(key);
@@ -243,12 +267,45 @@ impl ArtManager {
                 });
             if path.is_some() {
                 self.pending.insert(key.clone());
+                let cur_gen = self.key_gen(&key);
                 let _ = self.req_tx.send(ArtRequest {
                     key,
                     path,
                     exe_for_icon: None,
                     slot: ArtSlot::Hero,
                     cache_dir: self.cache_dir.clone(),
+                    generation: cur_gen,
+                });
+            } else {
+                self.failed.insert(key);
+            }
+        }
+        None
+    }
+
+    /// Asynchronously load a game's floating transparent title logo (for Hero Spotlight & Immersive Mode).
+    pub fn get_logo(&mut self, game: &GameEntry) -> Option<&TextureHandle> {
+        let key = format!("logo:{}", game.id);
+        if self.textures.contains_key(&key) {
+            self.touch_lru(&key);
+            return self.textures.get(&key).map(|(h, _)| h);
+        }
+        if !self.pending.contains(&key) && !self.failed.contains(&key) {
+            let path = game
+                .logo_path
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_file());
+            if path.is_some() {
+                self.pending.insert(key.clone());
+                let cur_gen = self.key_gen(&key);
+                let _ = self.req_tx.send(ArtRequest {
+                    key,
+                    path,
+                    exe_for_icon: None,
+                    slot: ArtSlot::Logo,
+                    cache_dir: self.cache_dir.clone(),
+                    generation: cur_gen,
                 });
             } else {
                 self.failed.insert(key);
@@ -258,8 +315,11 @@ impl ArtManager {
     }
 
     pub fn invalidate_game(&mut self, game_id: &str) {
-        for prefix in ["cov:", "hero:", "icon:"] {
+        self.generation = self.generation.wrapping_add(1);
+        for prefix in ["cov:", "hero:", "icon:", "logo:"] {
             let key = format!("{prefix}{game_id}");
+            let next_g = self.key_gen(&key).wrapping_add(1);
+            self.key_generations.insert(key.clone(), next_g);
             self.textures.remove(&key);
             self.lru.retain(|k| k != &key);
             self.pending.remove(&key);
@@ -312,6 +372,7 @@ fn process_art_request(req: ArtRequest) -> Option<ArtLoaded> {
                     rgba: Vec::new(),
                     dominant_rgb: [108, 224, 255],
                     extracted_icon_path: None,
+                    generation: req.generation,
                 });
             }
         } else {
@@ -320,19 +381,34 @@ fn process_art_request(req: ArtRequest) -> Option<ArtLoaded> {
         }
     };
 
-    let Ok(decoded) = image::open(&img_path) else {
+    let decoded = (|| -> Option<image::DynamicImage> {
+        let mut reader = image::ImageReader::open(&img_path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4096);
+        limits.max_image_height = Some(4096);
+        limits.max_alloc = Some(64 * 1024 * 1024);
+        reader.limits(limits);
+        reader.decode().ok()
+    })();
+
+    let Some(decoded) = decoded else {
         return Some(ArtLoaded {
             key: req.key,
             size: [0, 0],
             rgba: Vec::new(),
             dominant_rgb: [108, 224, 255],
             extracted_icon_path,
+            generation: req.generation,
         });
     };
 
     let (max_w, max_h) = match req.slot {
         ArtSlot::Cover => (320u32, 480u32),
         ArtSlot::Hero => (960u32, 540u32),
+        ArtSlot::Logo => (480u32, 220u32),
     };
 
     let resized = if decoded.width() > max_w || decoded.height() > max_h {
@@ -350,6 +426,7 @@ fn process_art_request(req: ArtRequest) -> Option<ArtLoaded> {
         rgba: rgba_img.into_raw(),
         dominant_rgb,
         extracted_icon_path,
+        generation: req.generation,
     })
 }
 
@@ -513,6 +590,11 @@ fn save_png_atomic(img: &image::RgbaImage, out_path: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("img.png");
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let tmp = out_path.with_file_name(format!(".{fname}.{pid}.{seq}.tmp"));
     if img.save_with_format(&tmp, image::ImageFormat::Png).is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -522,7 +604,7 @@ fn save_png_atomic(img: &image::RgbaImage, out_path: &Path) -> bool {
         Ok(()) => true,
         Err(_) => {
             let _ = std::fs::remove_file(&tmp);
-            out_path.exists()
+            false
         }
     }
 }
@@ -584,8 +666,8 @@ fn extract_exe_icon_to_png(exe: &Path, out_path: &Path) -> bool {
             return false;
         }
 
-        let w = bm.bmWidth.clamp(1, 512) as u32;
-        let h = bm.bmHeight.clamp(1, 512) as u32;
+        let w = bm.bmWidth.unsigned_abs().clamp(1, 512);
+        let h = bm.bmHeight.unsigned_abs().clamp(1, 512);
         let mut bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -614,7 +696,7 @@ fn extract_exe_icon_to_png(exe: &Path, out_path: &Path) -> bool {
             DestroyIcon(large_icon);
             return false;
         }
-        let old = SelectObject(dc, info.hbmColor);
+        // Per Win32 contract, the bitmap must NOT be selected into dc when calling GetDIBits.
         let mut buf = vec![0u8; (w * h * 4) as usize];
         let lines = GetDIBits(
             dc,
@@ -625,7 +707,23 @@ fn extract_exe_icon_to_png(exe: &Path, out_path: &Path) -> bool {
             &mut bi,
             DIB_RGB_COLORS,
         );
-        SelectObject(dc, old);
+
+        // Read the monochrome AND mask if the icon lacks an embedded alpha channel
+        let mut mask_buf = vec![0u8; (w * h * 4) as usize];
+        let mask_lines = if !info.hbmMask.is_null() {
+            GetDIBits(
+                dc,
+                info.hbmMask,
+                0,
+                h,
+                mask_buf.as_mut_ptr() as *mut _,
+                &mut bi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+
         DeleteDC(dc);
         if !info.hbmColor.is_null() {
             DeleteObject(info.hbmColor);
@@ -647,10 +745,12 @@ fn extract_exe_icon_to_png(exe: &Path, out_path: &Path) -> bool {
             }
         }
         if !any_alpha {
-            for chunk in buf.as_chunks_mut::<4>().0 {
-                chunk[3] = 255;
+            for (i, chunk) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let masked = mask_lines != 0 && mask_buf[i * 4] != 0;
+                chunk[3] = if masked { 0 } else { 255 };
             }
         }
+        let _ = SelectObject;
         image::RgbaImage::from_raw(w, h, buf).is_some_and(|img| save_png_atomic(&img, out_path))
     }
 }

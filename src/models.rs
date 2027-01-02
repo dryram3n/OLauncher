@@ -225,6 +225,13 @@ pub struct GameEntry {
     pub notes: String,
     pub user_modified: bool,
     pub installed: bool,
+    pub completion_status: crate::smart_collections::CompletionStatus,
+    pub user_rating: u8,
+    pub hltb_hours_override: Option<f32>,
+    pub launch_profile: crate::orchestrator::LaunchProfile,
+    pub save_dir: String,
+    pub save_dir_confirmed: bool,
+    pub auto_backup_saves: bool,
 }
 
 impl Default for GameEntry {
@@ -264,6 +271,13 @@ impl Default for GameEntry {
             notes: String::new(),
             user_modified: false,
             installed: true,
+            completion_status: crate::smart_collections::CompletionStatus::None,
+            user_rating: 0,
+            hltb_hours_override: None,
+            launch_profile: crate::orchestrator::LaunchProfile::default(),
+            save_dir: String::new(),
+            save_dir_confirmed: false,
+            auto_backup_saves: false,
         }
     }
 }
@@ -430,6 +444,8 @@ pub enum LibraryViewTab {
     Hidden,
     Source(GameSource),
     Collection(String),
+    SmartPlaylist(String),
+    PlayNext,
     Drive(String),
 }
 
@@ -885,6 +901,7 @@ pub enum OverlayPreset {
     Simple,
     Advanced,
     Benchmark,
+    Strip,
     Custom,
 }
 
@@ -894,6 +911,7 @@ impl OverlayPreset {
         OverlayPreset::Simple,
         OverlayPreset::Advanced,
         OverlayPreset::Benchmark,
+        OverlayPreset::Strip,
         OverlayPreset::Custom,
     ];
 
@@ -903,6 +921,7 @@ impl OverlayPreset {
             OverlayPreset::Simple => "Simple",
             OverlayPreset::Advanced => "Advanced",
             OverlayPreset::Benchmark => "Benchmark",
+            OverlayPreset::Strip => "Strip",
             OverlayPreset::Custom => "Custom",
         }
     }
@@ -913,7 +932,63 @@ impl OverlayPreset {
             OverlayPreset::Simple => "FPS, frame gen, upscaler, core specs, one tip",
             OverlayPreset::Advanced => "Adds 1% lows, graph, session stats, full specs",
             OverlayPreset::Benchmark => "All metrics, graph, frame gen ratio, present mode",
+            OverlayPreset::Strip => "Compact single-row horizontal performance bar",
             OverlayPreset::Custom => "Pick each metric and tune the layout",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CrosshairStyle {
+    #[default]
+    Dot,
+    Cross,
+    CircleDot,
+    TCross,
+}
+
+impl CrosshairStyle {
+    pub const ALL: &'static [CrosshairStyle] = &[
+        CrosshairStyle::Dot,
+        CrosshairStyle::Cross,
+        CrosshairStyle::CircleDot,
+        CrosshairStyle::TCross,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CrosshairStyle::Dot => "Center Dot",
+            CrosshairStyle::Cross => "Classic Cross",
+            CrosshairStyle::CircleDot => "Circle + Dot",
+            CrosshairStyle::TCross => "T-Cross",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayCrosshairConfig {
+    pub enabled: bool,
+    pub style: CrosshairStyle,
+    pub size: f32,
+    pub thickness: f32,
+    pub gap: f32,
+    pub opacity: f32,
+    pub color: [u8; 3],
+    pub outline: bool,
+}
+
+impl Default for OverlayCrosshairConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            style: CrosshairStyle::Cross,
+            size: 10.0,
+            thickness: 2.0,
+            gap: 4.0,
+            opacity: 0.9,
+            color: [106, 240, 178],
+            outline: true,
         }
     }
 }
@@ -962,6 +1037,14 @@ pub struct OverlayCustomConfig {
     pub show_hardware: bool,
     pub show_hardware_full: bool,
     pub show_tips: bool,
+    pub show_cpu_gpu: bool,
+    pub show_vram_ram: bool,
+    pub show_clock: bool,
+    pub show_session_timer: bool,
+    pub show_pinned_note: bool,
+    pub horizontal_strip: bool,
+    pub tips_count: u8,
+    pub show_worst_best: bool,
     pub width: f32,
     pub font_scale: f32,
     pub use_theme_accent: bool,
@@ -982,6 +1065,14 @@ impl Default for OverlayCustomConfig {
             show_hardware: true,
             show_hardware_full: true,
             show_tips: true,
+            show_cpu_gpu: true,
+            show_vram_ram: true,
+            show_clock: false,
+            show_session_timer: true,
+            show_pinned_note: false,
+            horizontal_strip: false,
+            tips_count: 1,
+            show_worst_best: false,
             width: 348.0,
             font_scale: 1.0,
             use_theme_accent: true,
@@ -996,7 +1087,11 @@ pub struct OverlayConfig {
     pub enabled: bool,
     pub preset: OverlayPreset,
     pub auto_show_in_games: bool,
+    pub hide_when_unfocused: bool,
+    pub scan_game_modules: bool,
     pub hotkey_enabled: bool,
+    /// Overlay toggle hotkey, e.g. "Ctrl+Shift+O".
+    pub hotkey: String,
     pub show_tips: bool,
     pub online_tips: bool,
     pub tips_rotate_secs: u32,
@@ -1007,6 +1102,7 @@ pub struct OverlayConfig {
     pub scale: f32,
     pub presentmon_path: String,
     pub custom: OverlayCustomConfig,
+    pub crosshair: OverlayCrosshairConfig,
 }
 
 impl Default for OverlayConfig {
@@ -1015,7 +1111,10 @@ impl Default for OverlayConfig {
             enabled: true,
             preset: OverlayPreset::Simple,
             auto_show_in_games: true,
+            hide_when_unfocused: true,
+            scan_game_modules: true,
             hotkey_enabled: true,
+            hotkey: "Ctrl+Shift+O".to_string(),
             show_tips: true,
             online_tips: true,
             tips_rotate_secs: 8,
@@ -1026,6 +1125,7 @@ impl Default for OverlayConfig {
             scale: 1.0,
             presentmon_path: String::new(),
             custom: OverlayCustomConfig::default(),
+            crosshair: OverlayCrosshairConfig::default(),
         }
     }
 }
@@ -1126,6 +1226,8 @@ pub struct AppConfig {
     pub close_to_tray: bool,
     pub sleep_mode_when_hidden: bool,
     pub global_hotkey_enabled: bool,
+    /// Launcher summon hotkey, e.g. "Ctrl+Shift+G".
+    pub summon_hotkey: String,
     pub adaptive_palette: bool,
     pub steam_web_api_key: String,
     pub steam_id_64: String,
@@ -1143,6 +1245,9 @@ pub struct AppConfig {
     pub window_width: f32,
     pub window_height: f32,
     pub collections: Vec<Collection>,
+    pub smart_playlists: Vec<crate::smart_collections::SmartPlaylist>,
+    pub play_next_queue: Vec<String>,
+    pub save_vault_sync_dir: String,
 }
 
 impl Default for AppConfig {
@@ -1169,6 +1274,7 @@ impl Default for AppConfig {
             close_to_tray: false,
             sleep_mode_when_hidden: true,
             global_hotkey_enabled: true,
+            summon_hotkey: "Ctrl+Shift+G".to_string(),
             adaptive_palette: true,
             steam_web_api_key: String::new(),
             steam_id_64: String::new(),
@@ -1202,6 +1308,9 @@ impl Default for AppConfig {
                     color_hex: "#F6C26B".to_string(),
                 },
             ],
+            smart_playlists: crate::smart_collections::default_smart_playlists(),
+            play_next_queue: Vec::new(),
+            save_vault_sync_dir: String::new(),
         }
     }
 }

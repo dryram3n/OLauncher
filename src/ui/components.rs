@@ -41,6 +41,7 @@ pub enum IconKind {
     Cursor,
     Layers,
     Database,
+    Gear,
 }
 
 pub fn paint_icon(
@@ -358,6 +359,26 @@ pub fn paint_icon(
                 stroke,
             );
         }
+        IconKind::Gear => {
+            let teeth = 8;
+            let outer = r * 0.88;
+            let inner = r * 0.64;
+            let mut pts = Vec::with_capacity(teeth * 4);
+            for i in 0..teeth {
+                let base = (i as f32 / teeth as f32) * std::f32::consts::TAU;
+                let step = std::f32::consts::TAU / teeth as f32;
+                let a0 = base - step * 0.20;
+                let a1 = base - step * 0.12;
+                let a2 = base + step * 0.12;
+                let a3 = base + step * 0.20;
+                pts.push(center + Vec2::new(a0.cos() * inner, a0.sin() * inner));
+                pts.push(center + Vec2::new(a1.cos() * outer, a1.sin() * outer));
+                pts.push(center + Vec2::new(a2.cos() * outer, a2.sin() * outer));
+                pts.push(center + Vec2::new(a3.cos() * inner, a3.sin() * inner));
+            }
+            painter.add(Shape::closed_line(pts, stroke));
+            painter.circle_stroke(center, r * 0.30, stroke);
+        }
     }
 }
 
@@ -397,6 +418,9 @@ pub fn icon_button(
         rgb(theme.text_muted)
     };
     paint_icon(ui.painter(), rect.center(), size * 0.5, icon, fg);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let label = tooltip.to_string();
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(
@@ -460,6 +484,9 @@ pub fn pill_button(
         semi_font(12.0),
         text_col,
     );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, label));
     resp
 }
@@ -731,10 +758,11 @@ pub fn render_game_card(
                 19.0,
             ),
         );
+        let badge_alpha = (theme.surface_opacity.clamp(0.45, 1.0) * 210.0).round() as u8;
         ui.painter().rect_filled(
             b_rect,
             CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(10, 12, 16, 198),
+            Color32::from_rgba_unmultiplied(10, 12, 16, badge_alpha),
         );
         ui.painter().rect_stroke(
             b_rect,
@@ -797,10 +825,11 @@ pub fn render_game_card(
             rect.right_top() + Vec2::new(-34.0, 8.0),
             Vec2::new(26.0, 19.0),
         );
+        let drive_alpha = (theme.surface_opacity.clamp(0.45, 1.0) * 195.0).round() as u8;
         ui.painter().rect_filled(
             d_rect,
             CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(10, 12, 16, 180),
+            Color32::from_rgba_unmultiplied(10, 12, 16, drive_alpha),
         );
         ui.painter().text(
             d_rect.center(),
@@ -857,6 +886,7 @@ pub fn render_game_card(
     }
 
     if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         ui.painter().circle_filled(
             play_rect.center(),
             if play_hover { 25.0 } else { 22.0 },

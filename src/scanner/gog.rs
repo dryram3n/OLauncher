@@ -111,6 +111,10 @@ pub fn scan_gog(drives: &[DriveInfo]) -> (Vec<GameEntry>, Vec<PathBuf>) {
                 let Ok(inner) = fs::read_dir(&fpath) else {
                     continue;
                 };
+                // Collect all goggame-*.info files and prefer the root manifest (rootGameId == gameId)
+                // over DLC manifests that live in the same folder.
+                type GogManifestCandidate = (bool, String, String, Option<PathBuf>, Vec<String>);
+                let mut candidates: Vec<GogManifestCandidate> = Vec::new();
                 for file in inner.flatten() {
                     let ip = file.path();
                     let name = ip.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -127,48 +131,69 @@ pub fn scan_gog(drives: &[DriveInfo]) -> (Vec<GameEntry>, Vec<PathBuf>) {
                         .get("name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
-                        .trim();
+                        .trim()
+                        .to_string();
                     let game_id = val
                         .get("gameId")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
+                        .trim()
                         .to_string();
                     if title.is_empty() || game_id.is_empty() {
                         continue;
                     }
-                    if seen.contains(&game_id)
-                        || seen.contains(&fpath.to_string_lossy().to_lowercase())
-                    {
-                        continue;
-                    }
+                    let root_id = val
+                        .get("rootGameId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let is_root = root_id.is_empty() || root_id == game_id;
                     let primary_task =
                         val.get("playTasks")
                             .and_then(|v| v.as_array())
                             .and_then(|arr| {
-                                arr.iter()
+                                let file_tasks: Vec<_> = arr
+                                    .iter()
+                                    .filter(|t| {
+                                        t.get("type")
+                                            .and_then(|s| s.as_str())
+                                            .is_none_or(|ty| !ty.eq_ignore_ascii_case("URLTask"))
+                                    })
+                                    .collect();
+                                file_tasks
+                                    .iter()
+                                    .copied()
                                     .find(|t| {
                                         t.get("isPrimary")
                                             .and_then(|b| b.as_bool())
                                             .unwrap_or(false)
                                     })
-                                    .or_else(|| arr.first())
+                                    .or_else(|| file_tasks.first().copied())
                             });
                     let exe = primary_task
                         .and_then(|t| t.get("path").and_then(|p| p.as_str()))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(|rel_exe| fpath.join(rel_exe))
-                        .filter(|p| p.exists());
+                        .filter(|p| p.is_file());
                     let task_args = primary_task
                         .and_then(|t| t.get("arguments").and_then(|p| p.as_str()))
                         .map(crate::launcher::split_args)
                         .unwrap_or_default();
-
+                    candidates.push((is_root, game_id, title, exe, task_args));
+                }
+                candidates.sort_by_key(|c| std::cmp::Reverse((c.0, c.3.is_some())));
+                if let Some((_, game_id, title, exe, task_args)) = candidates.into_iter().next() {
+                    let dir_norm = fpath
+                        .to_string_lossy()
+                        .replace('/', "\\")
+                        .trim_end_matches('\\')
+                        .to_lowercase();
+                    if seen.contains(&game_id) || seen.contains(&dir_norm) {
+                        continue;
+                    }
                     seen.insert(game_id.clone());
-                    seen.insert(
-                        fpath
-                            .to_string_lossy()
-                            .trim_end_matches('\\')
-                            .to_lowercase(),
-                    );
+                    seen.insert(dir_norm);
                     owned_dirs.push(fpath.clone());
 
                     let launch = if let Some(ref exe_p) = exe {
@@ -179,14 +204,17 @@ pub fn scan_gog(drives: &[DriveInfo]) -> (Vec<GameEntry>, Vec<PathBuf>) {
                         }
                     } else {
                         LaunchAction::Uri {
-                            uri: format!("goggalaxy://openGameView/{game_id}"),
+                            uri: format!(
+                                "goggalaxy://openGameView/{}",
+                                crate::launcher::url_encode_segment(&game_id)
+                            ),
                         }
                     };
 
                     games.push(GameEntry {
                         id: format!("gog_{}", fnv1a_hex(&game_id)),
-                        title: title.to_string(),
-                        sort_title: GameEntry::normalized_sort_title(title),
+                        title: title.clone(),
+                        sort_title: GameEntry::normalized_sort_title(&title),
                         source: GameSource::Gog,
                         source_id: Some(game_id),
                         install_dir: Some(fpath.to_string_lossy().to_string()),

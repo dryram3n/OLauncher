@@ -2,23 +2,29 @@
 
 mod achievements_sync;
 mod artwork;
+mod hotkey;
 mod audio;
 mod backfill;
 mod captures;
 mod cleanup;
+mod config_lab;
 mod fx;
 mod game_info;
 mod input;
 mod install_core;
 mod installer_ui;
+mod journal;
 mod launcher;
 mod models;
 mod net;
+mod orchestrator;
 mod overlay;
 mod progression;
 mod relocate;
+mod save_vault;
 mod scanner;
 mod single_instance;
+mod smart_collections;
 mod storage;
 #[cfg(test)]
 mod tests;

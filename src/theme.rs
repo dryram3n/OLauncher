@@ -652,12 +652,22 @@ pub fn install_fonts_with_selection(ctx: &egui::Context, font_id: &str) {
         }
     }
 
+    let windir = std::env::var("WINDIR")
+        .or_else(|_| std::env::var("SystemRoot"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string());
+    let fdir = std::path::PathBuf::from(windir).join("Fonts");
+    let mut loaded_semi = false;
     for path in selected.bold_paths.iter().chain(&[
         r"C:\Windows\Fonts\seguisb.ttf",
         r"C:\Windows\Fonts\segoeuib.ttf",
         r"C:\Windows\Fonts\bahnschrift.ttf",
     ]) {
-        if let Ok(bytes) = std::fs::read(path) {
+        let p = std::path::Path::new(path)
+            .file_name()
+            .map(|f| fdir.join(f))
+            .filter(|f| f.is_file())
+            .unwrap_or_else(|| std::path::PathBuf::from(path));
+        if let Ok(bytes) = std::fs::read(&p) {
             fonts
                 .font_data
                 .insert("ui_semi".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -673,17 +683,25 @@ pub fn install_fonts_with_selection(ctx: &egui::Context, font_id: &str) {
                     .or_default()
                     .push("ui_sans".to_owned());
             }
+            loaded_semi = true;
             break;
         }
     }
+    // Always register "semibold" so widgets never panic or draw blank if no bold font file exists
+    if !loaded_semi {
+        let fallback = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(FontFamily::Name("semibold".into()), fallback);
+    }
 
-    let candidates_mono = [
-        r"C:\Windows\Fonts\CascadiaMono.ttf",
-        r"C:\Windows\Fonts\CascadiaCode.ttf",
-        r"C:\Windows\Fonts\consola.ttf",
-    ];
-    for path in candidates_mono {
-        if let Ok(bytes) = std::fs::read(path) {
+    let candidates_mono = ["CascadiaMono.ttf", "CascadiaCode.ttf", "consola.ttf"];
+    for name in candidates_mono {
+        if let Ok(bytes) = std::fs::read(fdir.join(name)) {
             fonts
                 .font_data
                 .insert("ui_mono".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -692,6 +710,29 @@ pub fn install_fonts_with_selection(ctx: &egui::Context, font_id: &str) {
                 .entry(FontFamily::Monospace)
                 .or_default()
                 .insert(0, "ui_mono".to_owned());
+            break;
+        }
+    }
+
+    // Optional CJK fallback font so Japanese/Chinese/Korean game titles render cleanly
+    for cjk in ["meiryo.ttc", "msyh.ttc", "malgun.ttf"] {
+        let p = fdir.join(cjk);
+        if p.is_file()
+            && let Ok(bytes) = std::fs::read(&p)
+        {
+            fonts
+                .font_data
+                .insert("ui_cjk".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("ui_cjk".to_owned());
+            fonts
+                .families
+                .entry(FontFamily::Name("semibold".into()))
+                .or_default()
+                .push("ui_cjk".to_owned());
             break;
         }
     }
@@ -759,9 +800,7 @@ pub fn apply_theme_to_ctx(ctx: &egui::Context, theme: &ThemeConfig) {
     visuals.window_shadow = visuals.popup_shadow;
 
     ctx.set_visuals(visuals);
-    ctx.set_pixels_per_point(
-        ctx.native_pixels_per_point().unwrap_or(1.0) * theme.ui_scale.clamp(0.8, 1.4),
-    );
+    ctx.set_zoom_factor(theme.ui_scale.clamp(0.85, 1.3));
 
     let mut style = (*ctx.global_style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);

@@ -54,14 +54,14 @@ pub fn mono(size: f32) -> FontId {
 
 pub fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    let windir = std::env::var("WINDIR")
+        .or_else(|_| std::env::var("SystemRoot"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string());
+    let fdir = std::path::PathBuf::from(windir).join("Fonts");
 
-    let sans = [
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\SegUIVar.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-    ];
-    for path in sans {
-        if let Ok(bytes) = std::fs::read(path) {
+    let sans = ["segoeui.ttf", "SegUIVar.ttf", "arial.ttf"];
+    for name in sans {
+        if let Ok(bytes) = std::fs::read(fdir.join(name)) {
             fonts.font_data.insert(
                 "ui_sans".to_owned(),
                 Arc::new(egui::FontData::from_owned(bytes)),
@@ -76,12 +76,8 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
 
     let mut has_semibold = false;
-    for path in [
-        r"C:\Windows\Fonts\seguisb.ttf",
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\bahnschrift.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
+    for name in ["seguisb.ttf", "segoeuib.ttf", "bahnschrift.ttf"] {
+        if let Ok(bytes) = std::fs::read(fdir.join(name)) {
             fonts.font_data.insert(
                 "ui_semi".to_owned(),
                 Arc::new(egui::FontData::from_owned(bytes)),
@@ -426,7 +422,10 @@ pub fn checkbox_row(
 ) -> Response {
     let height = if description.is_empty() { 40.0 } else { 52.0 };
     let width = ui.available_width();
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let (rect, mut response) = ui.allocate_exact_size(
+        Vec2::new(width, height),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
     if enabled {
         if response.clicked() {
             *checked = !*checked;
@@ -547,22 +546,31 @@ pub fn paint_bullet(
     h
 }
 
-/// Simple key/value row used on summary cards.
+/// Simple key/value row used on summary cards with clipping to avoid overlapping long paths.
 pub fn kv_row(ui: &mut Ui, label: &str, value: &str, value_color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
     let painter = ui.painter();
-    painter.text(
-        Pos2::new(rect.left() + 2.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        body(12.0),
+    let label_galley = painter.layout_no_wrap(label.to_string(), body(12.0), MUTED);
+    let label_w = label_galley.size().x;
+    painter.galley(
+        Pos2::new(rect.left() + 2.0, rect.center().y - label_galley.size().y * 0.5),
+        label_galley,
         MUTED,
     );
-    painter.text(
-        Pos2::new(rect.right() - 2.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        value,
-        semibold(12.5),
+    let max_val_w = (rect.width() - label_w - 18.0).max(40.0);
+    let clip = Rect::from_min_max(
+        Pos2::new(rect.right() - max_val_w - 2.0, rect.top()),
+        Pos2::new(rect.right() - 2.0, rect.bottom()),
+    );
+    let val_galley = painter.layout_no_wrap(value.to_string(), semibold(12.5), value_color);
+    let vx = if val_galley.size().x <= max_val_w {
+        clip.right() - val_galley.size().x
+    } else {
+        clip.left()
+    };
+    painter.with_clip_rect(clip).galley(
+        Pos2::new(vx, rect.center().y - val_galley.size().y * 0.5),
+        val_galley,
         value_color,
     );
 }

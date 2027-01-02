@@ -322,7 +322,9 @@ pub fn fetch_game_info_for_language(
             .clone()
             .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
     } else {
-        known_appid.map(|s| s.to_string())
+        known_appid
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
     }
     .or_else(|| crate::backfill::search_steam_appid(&query_title));
 
@@ -822,12 +824,9 @@ pub fn extract_pcgamingwiki_tips(wt: &str) -> Vec<String> {
         }
     }
     fn extract_fixbox_desc(template: &str) -> Option<String> {
-        let inner = template
-            .trim()
-            .strip_prefix("{{")
-            .unwrap_or(template)
-            .strip_suffix("}}")
-            .unwrap_or(template);
+        let trimmed = template.trim();
+        let inner = trimmed.strip_prefix("{{").unwrap_or(trimmed);
+        let inner = inner.strip_suffix("}}").unwrap_or(inner);
         for part in split_template_params(inner).into_iter().skip(1) {
             let trimmed = part.trim();
             if let Some(eq) = trimmed.find('=') {
@@ -919,9 +918,21 @@ pub fn parse_pcgamingwiki_wikitext(wt: &str) -> PcgwParsedInfo {
 
     // 1. Parse Windows {{System requirements|...}} block (fallback to first System requirements block)
     let mut chosen_block: Option<String> = None;
+    let wt_bytes = wt.as_bytes();
+    let needle = b"{{system requirements";
     let mut search_from = 0usize;
-    while let Some(rel) = wt[search_from..].find("{{System requirements") {
+    while search_from + needle.len() <= wt_bytes.len() {
+        let rel_opt = wt_bytes[search_from..]
+            .windows(needle.len())
+            .position(|w| w.eq_ignore_ascii_case(needle));
+        let Some(rel) = rel_opt else {
+            break;
+        };
         let start = search_from + rel;
+        if !wt.is_char_boundary(start) {
+            search_from = start + 1;
+            continue;
+        }
         if let Some(block) = extract_template_block(&wt[start..]) {
             let low = block.to_ascii_lowercase();
             let is_win = low.contains("osfamily") && low.contains("windows");
@@ -932,7 +943,7 @@ pub fn parse_pcgamingwiki_wikitext(wt: &str) -> PcgwParsedInfo {
             if chosen_block.is_none() {
                 chosen_block = Some(block);
             }
-            search_from = start + 20;
+            search_from = start + needle.len();
         } else {
             break;
         }
@@ -1117,11 +1128,8 @@ fn extract_template_block(s: &str) -> Option<String> {
 
 fn parse_template_kv(block: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
-    let inner = block
-        .strip_prefix("{{")
-        .unwrap_or(block)
-        .strip_suffix("}}")
-        .unwrap_or(block);
+    let inner = block.strip_prefix("{{").unwrap_or(block);
+    let inner = inner.strip_suffix("}}").unwrap_or(inner);
     for line in inner.lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix('|')
@@ -1269,31 +1277,90 @@ pub fn fetch_wikipedia_summary(title: &str) -> Option<WikiSummary> {
 }
 
 pub fn strip_html_to_text(html: &str) -> String {
-    let with_breaks = html
-        .replace("<br>", "\n")
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("</li>", "\n")
-        .replace("<li>", "- ")
-        .replace("</p>", "\n");
-
-    let mut out = String::with_capacity(with_breaks.len());
-    let mut in_tag = false;
-    for ch in with_breaks.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut normalized = String::with_capacity(html.len());
+    let mut rest = html;
+    // Case-insensitive line-break / list replacements
+    while let Some(lt) = rest.find('<') {
+        normalized.push_str(&rest[..lt]);
+        let after = &rest[lt..];
+        let lower_head: String = after.chars().take(12).collect::<String>().to_ascii_lowercase();
+        if lower_head.starts_with("<br>")
+            || lower_head.starts_with("<br/>")
+            || lower_head.starts_with("<br />")
+            || lower_head.starts_with("</li>")
+            || lower_head.starts_with("</p>")
+        {
+            let end = after.find('>').unwrap_or(0) + 1;
+            normalized.push('\n');
+            rest = &after[end..];
+        } else if lower_head.starts_with("<li>") {
+            normalized.push_str("- ");
+            rest = &after[4..];
+        } else if let Some(gt) = after.find('>')
+            && !after[1..gt].contains('<')
+            && after[1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!'))
+        {
+            rest = &after[gt + 1..];
+        } else {
+            // Bare '<' such as "< 10 GB" or "<3": preserve literally!
+            normalized.push('<');
+            rest = &after[1..];
         }
     }
-    let decoded = out
+    normalized.push_str(rest);
+
+    // Strip common Steam News BBCode wrappers (e.g. [img]{STEAM_CLAN_IMAGE}...[/img])
+    let mut no_bb = String::with_capacity(normalized.len());
+    let mut br = normalized.as_str();
+    while let Some(s) = br.find('[') {
+        no_bb.push_str(&br[..s]);
+        let after = &br[s..];
+        let low_head: String = after.chars().take(10).collect::<String>().to_ascii_lowercase();
+        if low_head.starts_with("[img]")
+            && let Some(end) = after.to_ascii_lowercase().find("[/img]")
+        {
+            br = &after[end + 6..];
+            continue;
+        }
+        if let Some(close) = after.find(']') {
+            let tag = after[1..close].trim().to_ascii_lowercase();
+            let is_bb = tag.starts_with('/')
+                || matches!(
+                    tag.split('=').next().unwrap_or(""),
+                    "b" | "i" | "u" | "h1" | "h2" | "h3" | "url" | "img" | "list" | "olist" | "quote" | "code" | "spoiler" | "previewyoutube" | "dynamiclink" | "strike" | "noparse" | "table" | "tr" | "td" | "th" | "*"
+                );
+            if is_bb {
+                if tag == "*" {
+                    no_bb.push_str("- ");
+                }
+                br = &after[close + 1..];
+                continue;
+            }
+        }
+        no_bb.push('[');
+        br = &after[1..];
+    }
+    no_bb.push_str(br);
+
+    let decoded = no_bb
         .replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&#x27;", "'")
+        .replace("&rsquo;", "'")
+        .replace("&lsquo;", "'")
+        .replace("&rdquo;", "\"")
+        .replace("&ldquo;", "\"")
+        .replace("&#8217;", "'")
+        .replace("&#8211;", "-")
+        .replace("&#8212;", "-")
+        .replace("&ndash;", "-")
+        .replace("&mdash;", "-")
         .replace("&nbsp;", " ")
         .replace("&reg;", "")
         .replace("&trade;", "");
@@ -1301,7 +1368,7 @@ pub fn strip_html_to_text(html: &str) -> String {
     decoded
         .lines()
         .map(|l| l.trim())
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.is_empty() && !l.contains("{STEAM_CLAN_IMAGE}"))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1520,10 +1587,49 @@ pub fn estimate_gpu_tier(name: &str) -> u8 {
     }
 }
 
+fn parse_size_unit_gb(line: &str) -> Option<u32> {
+    // Scan `<number> <unit>` pairs so "64-bit OS, 16 GB RAM" -> 16 GB and "256 MB" -> 1 GB
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            let mut has_dot = false;
+            while i < chars.len()
+                && (chars[i].is_ascii_digit() || (chars[i] == '.' && !has_dot))
+            {
+                if chars[i] == '.' {
+                    has_dot = true;
+                }
+                i += 1;
+            }
+            let num_str: String = chars[start..i].iter().collect();
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let unit: String = chars[j..chars.len().min(j + 2)].iter().collect();
+            if let Ok(val) = num_str.parse::<f32>()
+                && val > 0.0
+            {
+                if unit == "tb" {
+                    return Some((val * 1024.0).round() as u32);
+                } else if unit == "gb" {
+                    return Some(val.ceil() as u32);
+                } else if unit == "mb" {
+                    return Some((val / 1024.0).ceil().max(1.0) as u32);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 pub fn parse_ram_gb(text: &str) -> Option<u32> {
     let low = text.to_ascii_lowercase();
     for line in low.lines() {
-        // Avoid false positives on GPU "VRAM" or "frame" lines
         if line.contains("vram") || line.contains("graphics") || line.contains("video") {
             continue;
         }
@@ -1531,19 +1637,11 @@ pub fn parse_ram_gb(text: &str) -> Option<u32> {
             || line.starts_with("ram")
             || line.contains(" ram")
             || line.contains("ram:");
-        if is_mem_line {
-            let num: String = line
-                .chars()
-                .skip_while(|c| !c.is_ascii_digit())
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(n) = num.parse::<u32>() {
-                if n > 0 && n <= 256 {
-                    return Some(n);
-                } else if (512..=16384).contains(&n) {
-                    return Some((n as f32 / 1024.0).ceil() as u32);
-                }
-            }
+        if is_mem_line
+            && let Some(gb) = parse_size_unit_gb(line)
+            && gb <= 256
+        {
+            return Some(gb);
         }
     }
     None
@@ -1552,25 +1650,15 @@ pub fn parse_ram_gb(text: &str) -> Option<u32> {
 pub fn parse_storage_gb(text: &str) -> Option<u32> {
     let low = text.to_ascii_lowercase();
     for line in low.lines() {
-        if line.contains("storage")
-            || line.contains("hard drive")
-            || line.contains("disk space")
-            || line.contains("available space")
-            || line.contains("hd space")
+        let kw_pos = ["storage", "hard drive", "disk space", "available space", "hd space"]
+            .iter()
+            .filter_map(|kw| line.find(kw))
+            .min();
+        if let Some(pos) = kw_pos
+            && let Some(gb) = parse_size_unit_gb(&line[pos..])
+            && gb <= 4096
         {
-            let num: String = line
-                .chars()
-                .skip_while(|c| !c.is_ascii_digit())
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(n) = num.parse::<u32>() {
-                if line.contains("mb") && n >= 100 {
-                    return Some((n as f32 / 1024.0).ceil() as u32);
-                }
-                if n > 0 && n <= 1000 {
-                    return Some(n);
-                }
-            }
+            return Some(gb);
         }
     }
     None
@@ -1583,10 +1671,84 @@ fn required_gpu_tier_from_text(text: &str) -> Option<u8> {
     let low = text.to_ascii_lowercase();
     for line in low.lines() {
         if line.contains("graphics") || line.contains("video card") || line.contains("gpu") {
-            return Some(estimate_gpu_tier(line));
+            return estimate_gpu_tier_opt(line);
         }
     }
     None
+}
+
+pub fn estimate_gpu_tier_opt(name: &str) -> Option<u8> {
+    let low = name.to_ascii_lowercase();
+    if low.contains("rtx 5090") || low.contains("rtx 5080") || low.contains("rtx 4090") {
+        Some(10)
+    } else if low.contains("rtx 5070")
+        || low.contains("rtx 4080")
+        || low.contains("7900 xtx")
+        || low.contains("9070 xt")
+    {
+        Some(9)
+    } else if low.contains("4070 ti")
+        || low.contains("4070 super")
+        || low.contains("5060 ti")
+        || low.contains("7900 xt")
+        || low.contains("rtx 3090")
+    {
+        Some(8)
+    } else if low.contains("rtx 4070")
+        || low.contains("rtx 3080")
+        || low.contains("7800 xt")
+        || low.contains("rx 6950")
+        || low.contains("rx 6900")
+    {
+        Some(7)
+    } else if low.contains("rtx 4060")
+        || low.contains("rtx 3070")
+        || low.contains("rx 7700")
+        || low.contains("rx 6800")
+        || low.contains("rtx 2080")
+    {
+        Some(6)
+    } else if low.contains("rtx 3060")
+        || low.contains("rtx 2070")
+        || low.contains("rtx 2060")
+        || low.contains("rx 6700")
+        || low.contains("rx 6600")
+        || low.contains("arc b")
+        || low.contains("arc a7")
+    {
+        Some(5)
+    } else if low.contains("1660")
+        || low.contains("gtx 1080")
+        || low.contains("gtx 1070")
+        || low.contains("rx 5700")
+        || low.contains("rx 590")
+        || low.contains("rx 580")
+    {
+        Some(4)
+    } else if low.contains("1650")
+        || low.contains("gtx 1060")
+        || low.contains("gtx 1050")
+        || low.contains("gtx 970")
+        || low.contains("gtx 960")
+        || low.contains("gtx 750")
+        || low.contains("rx 570")
+        || low.contains("rx 480")
+    {
+        Some(3)
+    } else if low.contains("uhd")
+        || low.contains("iris")
+        || low.contains("vega")
+        || low.contains("radeon graphics")
+        || low.contains("hd 4000")
+        || low.contains("8800 gt")
+        || low.contains("gtx 6")
+        || low.contains("gtx 5")
+        || low.contains("gtx 4")
+    {
+        Some(2)
+    } else {
+        None
+    }
 }
 
 pub fn compute_adjusted_fit(
@@ -1627,11 +1789,11 @@ pub fn compute_adjusted_fit(
             ));
         }
     }
-    if let Some(mr) = min_ram
-        && hw.ram_gb < mr
-    {
+    if let Some(mr) = min_ram {
         had_any_spec = true;
-        meets_min = false;
+        if hw.ram_gb < mr {
+            meets_min = false;
+        }
     }
 
     if let Some(rg) = rec_gpu {
@@ -1649,11 +1811,11 @@ pub fn compute_adjusted_fit(
             ));
         }
     }
-    if let Some(mg) = min_gpu
-        && hw.gpu_tier < mg
-    {
+    if let Some(mg) = min_gpu {
         had_any_spec = true;
-        meets_min = false;
+        if hw.gpu_tier < mg {
+            meets_min = false;
+        }
     }
 
     if let (Some(need_gb), Some(free_gb)) = (req_storage, drive_free_gb) {

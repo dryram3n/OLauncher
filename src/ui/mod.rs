@@ -1,3 +1,5 @@
+pub mod app_settings_view;
+pub mod blender_assets;
 pub mod cleanup_modal;
 pub mod components;
 pub mod detail_drawer;
@@ -9,6 +11,8 @@ pub mod library_view;
 pub mod overlay_view;
 pub mod overlays;
 pub mod profile_view;
+pub mod rewind_view;
+pub mod roulette_view;
 pub mod settings_view;
 pub mod update_modal;
 
@@ -21,6 +25,12 @@ use crate::cleanup::{
     CleanupExecResult, CleanupScanResult, execute_cleanup, run_official_uninstaller,
     scan_game_leftovers,
 };
+use crate::config_lab::{
+    ConfigFormat, DiscoveredConfig, IniEntry, discover_game_configs, parse_ini_entries,
+    patch_ini_lines, read_safe_config_text, rollback_config_backup, simple_line_diff,
+    write_config_with_backup,
+};
+use crate::journal::SessionJournal;
 use crate::fx::backdrop::{BackdropParams, init_backdrop_pipeline, paint_backdrop};
 use crate::fx::cursor::CustomCursor;
 use crate::fx::particles::ParticleSystem;
@@ -30,7 +40,7 @@ use crate::game_info::{
 use crate::input::{GamepadInput, NavEvent};
 use crate::launcher::{ActiveProcess, create_desktop_shortcut, launch_game, open_install_folder};
 use crate::models::{
-    AppConfig, DriveInfo, GameEntry, GameSource, LaunchAction, LaunchVariant, LibraryData,
+    AppConfig, DriveInfo, GameSource, LaunchAction, LaunchVariant, LibraryData,
     LibraryViewTab, QualityMode, ScanProgress, SortMode, StartupView, ThemeConfig,
 };
 use crate::overlay::{
@@ -43,7 +53,16 @@ use crate::progression::{
     record_game_launch, record_play_session,
 };
 use crate::relocate::{
-    RelocateProgress, apply_relocate_to_game, build_drive_radar, start_relocate_job,
+    DriveRadarSnapshot, RelocateProgress, apply_relocate_to_game, build_drive_radar,
+    start_relocate_job,
+};
+use crate::save_vault::{
+    AUTO_SNAPSHOT_FLUSH_DELAY_SECS, GameVaultManifest, create_snapshot, load_manifest,
+    restore_snapshot, total_vault_bytes, verify_snapshot,
+};
+use crate::smart_collections::{
+    CompletionStatus, MAX_RULES_PER_PLAYLIST, PlaylistRule, SmartPlaylist,
+    evaluate_playlist_counts, prune_play_next_queue,
 };
 use crate::scanner::{ScanOutput, drives::enumerate_drives, run_full_scan};
 use crate::storage::{StoragePaths, now_epoch, process_memory_mb};
@@ -52,6 +71,11 @@ use crate::theme::{
     mix_rgb, rgb, rgba,
 };
 use crate::tray::{TrayCommand, TrayController, TrayQuickGame, trim_working_set};
+use crate::ui::app_settings_view::{
+    AppSettingsActions, AppSettingsInput, AppSettingsTab, AppSettingsUiState,
+    render_app_settings_view,
+};
+use crate::ui::blender_assets::BlenderAssets;
 use crate::ui::cleanup_modal::{CleanupModalState, render_cleanup_modal};
 use crate::ui::components::{
     IconKind, body_font, icon_button, mono_font, paint_icon, pill_button, semi_font,
@@ -67,10 +91,15 @@ use crate::ui::immersive_view::render_immersive_view;
 use crate::ui::library_view::{
     LibraryActions, QuickFilter, SidebarStats, render_library_main, render_sidebar,
 };
-use crate::ui::overlay_view::{OverlayActions, OverlayViewInput, render_overlay_view};
+use crate::ui::overlay_view::{
+    OverlayActions, OverlaySubTab, OverlayViewInput, render_overlay_view,
+};
 use crate::ui::overlays::{
-    PaletteAction as OverlayPaletteAction, PaletteTab, RouletteAction, RouletteState,
-    render_command_palette as render_overlay_palette, render_roulette_modal,
+    PaletteAction as OverlayPaletteAction, PaletteTab,
+    render_command_palette as render_overlay_palette,
+};
+use crate::ui::roulette_view::{
+    WheelRouletteAction, WheelRouletteState, render_wheel_roulette_modal,
 };
 use crate::ui::profile_view::{AchFilterStatus, ProfileTab, render_profile_view};
 use crate::ui::settings_view::{SettingsTab, UpdateUiState, render_settings_view};
@@ -91,6 +120,7 @@ enum ActivePage {
     Profile,
     Overlay,
     Settings,
+    AppSettings,
 }
 
 struct Toast {
@@ -99,7 +129,9 @@ struct Toast {
     expires: Instant,
 }
 
-const URI_HANDOFF_SECS: u64 = 15;
+const URI_DISCOVERY_SECS: u64 = 90;
+
+type DetailAsyncResult = (String, Vec<LaunchVariant>, Vec<PathBuf>);
 
 pub struct OLauncherApp {
     storage: StoragePaths,
@@ -111,10 +143,13 @@ pub struct OLauncherApp {
     active_gpu_label: String,
     page: ActivePage,
     settings_tab: SettingsTab,
+    app_settings_tab: AppSettingsTab,
+    app_settings_ui: AppSettingsUiState,
     profile_tab: ProfileTab,
     ach_search: String,
     ach_status: AchFilterStatus,
     ach_cat: Option<AchCategory>,
+    ach_page: usize,
     immersive_mode: bool,
     immersive_focus: usize,
     immersive_scroll: f32,
@@ -132,6 +167,8 @@ pub struct OLauncherApp {
     detail_cached_id: Option<String>,
     detail_auto_variants: Vec<LaunchVariant>,
     detail_captures: Vec<PathBuf>,
+    detail_async_rx: Option<Receiver<DetailAsyncResult>>,
+    detail_manifest: GameVaultManifest,
     last_hovered_id: Option<String>,
 
     // System Tray, True Sleep Mode & Global Hotkey
@@ -142,7 +179,8 @@ pub struct OLauncherApp {
     sleeping_low_ram: bool,
 
     // Roulette & Drive Radar Relocation
-    roulette: RouletteState,
+    roulette: WheelRouletteState,
+    blender: BlenderAssets,
     relocate_rx: Option<Receiver<RelocateProgress>>,
     relocate_progress: Option<RelocateProgress>,
     relocate_targets: HashMap<String, String>,
@@ -169,16 +207,11 @@ pub struct OLauncherApp {
     ach_sync_rx: Option<Receiver<SyncOutput>>,
 
     palette_open: bool,
-    palette_just_opened: bool,
     palette_selected_idx: usize,
     palette_query: String,
     add_game_draft: AddGameDraft,
     add_col_draft: AddCollectionDraft,
     custom_theme_name: String,
-    reveal_api_key: bool,
-    confirm_reset_profile: bool,
-    new_scan_dir: String,
-    new_exclude_dir: String,
 
     saved_themes: Vec<(String, ThemeConfig)>,
     cached_art_bytes: u64,
@@ -210,6 +243,10 @@ pub struct OLauncherApp {
     overlay_controller: OverlayController,
     overlay_shared: Arc<Mutex<OverlayShared>>,
     overlay_game_id: Option<String>,
+    overlay_tab: OverlaySubTab,
+    overlay_game_search: String,
+    cached_overlay_games: Vec<usize>,
+    cached_overlay_games_key: (u64, usize, Option<String>),
     overlay_tips: HashMap<String, OverlayTips>,
     overlay_tips_loading: HashSet<String>,
     overlay_tips_tx: Sender<OverlayTips>,
@@ -230,16 +267,44 @@ pub struct OLauncherApp {
     config_dirty: bool,
     library_dirty: bool,
     profile_dirty: bool,
+    journal_dirty: bool,
     theme_dirty: bool,
     font_dirty: bool,
     library_version: u64,
     profile_version: u64,
-    cached_filter_key: (u64, LibraryViewTab, QuickFilter, SortMode, String, bool),
+    sp_version: u64,
+    cached_filter_key: (u64, u64, LibraryViewTab, QuickFilter, SortMode, String, bool),
     cached_filtered: Vec<usize>,
     cached_stats_version: u64,
     cached_stats: SidebarStats,
+    cached_sp_key: (u64, u64),
+    cached_sp_counts: Vec<(String, usize)>,
+    cached_radar_key: (u64, usize),
+    cached_radar: DriveRadarSnapshot,
     cached_snapshot_key: (u64, u64, usize),
     cached_snapshot: EvalSnapshot,
+    journal: SessionJournal,
+    cached_vault_bytes: u64,
+    pending_auto_vaults: Vec<(String, Instant)>,
+    vault_op_rx: Option<Receiver<Result<String, String>>>,
+    sp_builder_open: bool,
+    sp_builder_name: String,
+    sp_builder_rules: Vec<PlaylistRule>,
+    sp_builder_rule_kind: usize,
+    sp_builder_rule_num: f32,
+    sp_builder_rule_text: String,
+    sp_builder_rule_source: GameSource,
+    sp_builder_rule_status: CompletionStatus,
+    config_lab_open: bool,
+    config_lab_game_title: String,
+    config_lab_rx: Option<Receiver<Vec<DiscoveredConfig>>>,
+    config_lab_files: Vec<DiscoveredConfig>,
+    config_lab_selected: Option<usize>,
+    config_lab_orig_text: String,
+    config_lab_raw_draft: String,
+    config_lab_ini_entries: Vec<IniEntry>,
+    config_lab_ini_drafts: Vec<(usize, String)>,
+    config_lab_error: Option<String>,
     last_save: Instant,
     last_save_err_toast: Option<Instant>,
     last_window_size: Vec2,
@@ -257,9 +322,12 @@ impl OLauncherApp {
     ) -> Self {
         migrate_autostart_to_background();
         let storage = StoragePaths::resolve();
+        crate::orchestrator::recover_power_plan_on_startup(&storage.root);
         let config = storage.load_config();
         let library = storage.load_library();
         let mut profile = storage.load_profile();
+        let journal = SessionJournal::load(&storage.root.join("sessions.json"));
+        let cached_vault_bytes = total_vault_bytes(&storage.root);
         let info_cache = GameInfoCache::load(&storage.game_info_cache_file);
         install_fonts_with_selection(&cc.egui_ctx, &config.font_id);
 
@@ -325,7 +393,10 @@ impl OLauncherApp {
         let (streak_xp, cur_streak, streak_inc) = record_daily_login(&mut profile, &today);
         let init_snapshot =
             EvalSnapshot::build(&profile, &library.games, &config, saved_themes.len());
-        let tray = TrayController::start(config.global_hotkey_enabled, Some(cc.egui_ctx.clone()));
+        let tray = TrayController::start(
+            config.global_hotkey_enabled,
+            &config.summon_hotkey,
+            Some(cc.egui_ctx.clone()));
 
         let mut app = Self {
             storage,
@@ -344,11 +415,14 @@ impl OLauncherApp {
             } else {
                 ActivePage::Library
             },
-            settings_tab: SettingsTab::General,
+            settings_tab: SettingsTab::Theme,
+            app_settings_tab: AppSettingsTab::UpdatesAbout,
+            app_settings_ui: AppSettingsUiState::default(),
             profile_tab: ProfileTab::Overview,
             ach_search: String::new(),
             ach_status: AchFilterStatus::All,
             ach_cat: None,
+            ach_page: 0,
             immersive_mode: start_in_imm,
             immersive_focus: 0,
             immersive_scroll: 0.0,
@@ -366,6 +440,8 @@ impl OLauncherApp {
             detail_cached_id: None,
             detail_auto_variants: Vec::new(),
             detail_captures: Vec::new(),
+            detail_async_rx: None,
+            detail_manifest: GameVaultManifest::default(),
             last_hovered_id: None,
 
             tray,
@@ -374,7 +450,8 @@ impl OLauncherApp {
             allow_real_quit: false,
             sleeping_low_ram: false,
 
-            roulette: RouletteState::default(),
+            roulette: WheelRouletteState::default(),
+            blender: BlenderAssets::default(),
             relocate_rx: None,
             relocate_progress: None,
             relocate_targets: HashMap::new(),
@@ -396,16 +473,11 @@ impl OLauncherApp {
             ach_sync_rx: None,
 
             palette_open: false,
-            palette_just_opened: false,
             palette_selected_idx: 0,
             palette_query: String::new(),
             add_game_draft: AddGameDraft::default(),
             add_col_draft: AddCollectionDraft::default(),
             custom_theme_name: String::new(),
-            reveal_api_key: false,
-            confirm_reset_profile: false,
-            new_scan_dir: String::new(),
-            new_exclude_dir: String::new(),
 
             saved_themes,
             cached_art_bytes,
@@ -435,6 +507,10 @@ impl OLauncherApp {
             overlay_controller,
             overlay_shared,
             overlay_game_id: None,
+            overlay_tab: OverlaySubTab::QuickSetup,
+            overlay_game_search: String::new(),
+            cached_overlay_games: Vec::new(),
+            cached_overlay_games_key: (0, 0, None),
             overlay_tips: HashMap::new(),
             overlay_tips_loading: HashSet::new(),
             overlay_tips_tx,
@@ -452,11 +528,14 @@ impl OLauncherApp {
             config_dirty: false,
             library_dirty: false,
             profile_dirty: streak_xp > 0,
+            journal_dirty: false,
             theme_dirty: false,
             font_dirty: false,
             library_version: 1,
             profile_version: 1,
+            sp_version: 1,
             cached_filter_key: (
+                0,
                 0,
                 LibraryViewTab::All,
                 QuickFilter::All,
@@ -467,8 +546,39 @@ impl OLauncherApp {
             cached_filtered: Vec::new(),
             cached_stats_version: 0,
             cached_stats: SidebarStats::default(),
+            cached_sp_key: (0, 0),
+            cached_sp_counts: Vec::new(),
+            cached_radar_key: (0, 0),
+            cached_radar: DriveRadarSnapshot {
+                drives: Vec::new(),
+                dust_collectors: Vec::new(),
+                total_tracked_bytes: 0,
+                dust_reclaimable_bytes: 0,
+            },
             cached_snapshot_key: (1, 1, 0),
             cached_snapshot: init_snapshot,
+            journal,
+            cached_vault_bytes,
+            pending_auto_vaults: Vec::new(),
+            vault_op_rx: None,
+            sp_builder_open: false,
+            sp_builder_name: String::new(),
+            sp_builder_rules: Vec::new(),
+            sp_builder_rule_kind: 0,
+            sp_builder_rule_num: 10.0,
+            sp_builder_rule_text: String::new(),
+            sp_builder_rule_source: GameSource::Steam,
+            sp_builder_rule_status: CompletionStatus::Playing,
+            config_lab_open: false,
+            config_lab_game_title: String::new(),
+            config_lab_rx: None,
+            config_lab_files: Vec::new(),
+            config_lab_selected: None,
+            config_lab_orig_text: String::new(),
+            config_lab_raw_draft: String::new(),
+            config_lab_ini_entries: Vec::new(),
+            config_lab_ini_drafts: Vec::new(),
+            config_lab_error: None,
             last_save: Instant::now(),
             last_save_err_toast: None,
             last_window_size: init_win,
@@ -746,8 +856,20 @@ impl OLauncherApp {
 
     fn refresh_caches(&mut self) {
         if self.cached_stats_version != self.library_version {
+            if prune_play_next_queue(&mut self.config.play_next_queue, &self.library.games) {
+                self.config_dirty = true;
+            }
             self.cached_stats = SidebarStats::compute(&self.library.games);
             self.cached_stats_version = self.library_version;
+        }
+        let sp_key = (self.library_version, self.sp_version);
+        if self.cached_sp_key != sp_key {
+            self.cached_sp_counts = evaluate_playlist_counts(
+                &self.config.smart_playlists,
+                &self.library.games,
+                &self.info_cache,
+            );
+            self.cached_sp_key = sp_key;
         }
         let snap_key = (
             self.library_version,
@@ -764,15 +886,17 @@ impl OLauncherApp {
             self.cached_snapshot_key = snap_key;
         }
         let need_filter = self.cached_filter_key.0 != self.library_version
-            || self.cached_filter_key.1 != self.active_tab
-            || self.cached_filter_key.2 != self.quick_filter
-            || self.cached_filter_key.3 != self.config.sort_mode
-            || self.cached_filter_key.4 != self.search_query
-            || self.cached_filter_key.5 != self.config.show_offline_games;
+            || self.cached_filter_key.1 != self.sp_version
+            || self.cached_filter_key.2 != self.active_tab
+            || self.cached_filter_key.3 != self.quick_filter
+            || self.cached_filter_key.4 != self.config.sort_mode
+            || self.cached_filter_key.5 != self.search_query
+            || self.cached_filter_key.6 != self.config.show_offline_games;
         if need_filter {
             self.cached_filtered = self.compute_filtered_indices();
             self.cached_filter_key = (
                 self.library_version,
+                self.sp_version,
                 self.active_tab.clone(),
                 self.quick_filter,
                 self.config.sort_mode,
@@ -932,7 +1056,25 @@ impl OLauncherApp {
         };
         let game = self.library.games[pos].clone();
         match launch_game(&game) {
-            Ok(proc) => {
+            Ok(mut proc) => {
+                if game.launch_profile.high_perf_power_plan {
+                    crate::orchestrator::enter_boost_power_plan(&self.storage.root);
+                    proc.boosted_power = true;
+                }
+                if !game.launch_profile.pre_launch_exe.trim().is_empty() {
+                    match crate::orchestrator::spawn_companion(
+                        &game.launch_profile.pre_launch_exe,
+                        &game.launch_profile.pre_launch_args,
+                        game.launch_profile.allow_unc_companion,
+                    ) {
+                        Ok(child) => {
+                            if game.launch_profile.kill_companion_on_exit {
+                                proc.companion_child = Some(child);
+                            }
+                        }
+                        Err(e) => self.toast_err(e),
+                    }
+                }
                 self.audio.play(UiSound::Launch, &self.config.audio);
                 let entry = &mut self.library.games[pos];
                 entry.launch_count += 1;
@@ -972,7 +1114,25 @@ impl OLauncherApp {
             cwd: (!variant.cwd.trim().is_empty()).then(|| variant.cwd.clone()),
         };
         match launch_game(&custom_game) {
-            Ok(proc) => {
+            Ok(mut proc) => {
+                if custom_game.launch_profile.high_perf_power_plan {
+                    crate::orchestrator::enter_boost_power_plan(&self.storage.root);
+                    proc.boosted_power = true;
+                }
+                if !custom_game.launch_profile.pre_launch_exe.trim().is_empty() {
+                    match crate::orchestrator::spawn_companion(
+                        &custom_game.launch_profile.pre_launch_exe,
+                        &custom_game.launch_profile.pre_launch_args,
+                        custom_game.launch_profile.allow_unc_companion,
+                    ) {
+                        Ok(child) => {
+                            if custom_game.launch_profile.kill_companion_on_exit {
+                                proc.companion_child = Some(child);
+                            }
+                        }
+                        Err(e) => self.toast_err(e),
+                    }
+                }
                 self.audio.play(UiSound::Launch, &self.config.audio);
                 let entry = &mut self.library.games[pos];
                 entry.launch_count += 1;
@@ -1083,6 +1243,13 @@ impl OLauncherApp {
                 TrayCommand::LaunchGame(id) => {
                     self.launch_by_id(&id, ctx);
                 }
+                TrayCommand::ToggleOverlay => {
+                    if let Ok(mut g) = self.overlay_shared.lock() {
+                        g.config = self.config.overlay.clone();
+                        g.toggle_request = g.toggle_request.wrapping_add(1);
+                    }
+                    self.audio.play(UiSound::Toggle, &self.config.audio);
+                }
                 TrayCommand::Rescan => {
                     self.start_scan();
                 }
@@ -1098,6 +1265,7 @@ impl OLauncherApp {
             && (self.hidden_to_tray || (!focused && !self.running_procs.is_empty()));
         if should_sleep && !self.sleeping_low_ram {
             self.art.clear_memory_cache();
+            self.blender.clear_cache();
             trim_working_set();
             self.sleeping_low_ram = true;
         } else if !should_sleep && self.sleeping_low_ram {
@@ -1169,9 +1337,17 @@ impl OLauncherApp {
                 appid: self
                     .info_cache
                     .get(&p.info.game_id)
-                    .and_then(|c| c.steam_appid.clone()),
+                    .and_then(|c| c.steam_appid.clone())
+                    .or_else(|| {
+                        g.filter(|g| g.source == GameSource::Steam)
+                            .and_then(|g| g.source_id.clone())
+                    }),
                 drive: g.map(|g| g.drive.clone()).unwrap_or_default(),
                 install_dir: g.and_then(|g| g.install_dir.clone()).unwrap_or_default(),
+                session_started_epoch: Some(p.info.started_epoch),
+                pinned_note: g
+                    .map(|g| g.notes.trim().to_string())
+                    .filter(|s| !s.is_empty()),
             }
         });
 
@@ -1228,7 +1404,12 @@ impl OLauncherApp {
         let appid = self
             .info_cache
             .get(game_id)
-            .and_then(|c| c.steam_appid.clone());
+            .and_then(|c| c.steam_appid.clone())
+            .or_else(|| {
+                (game.source == GameSource::Steam)
+                    .then(|| game.source_id.clone())
+                    .flatten()
+            });
         if !self.config.overlay.online_tips {
             let offline = fetch_overlay_tips_offline(game_id, &title, appid.as_deref());
             self.overlay_tips_loading.remove(game_id);
@@ -1343,6 +1524,15 @@ impl OLauncherApp {
                     LibraryViewTab::Source(s) => !g.hidden && g.source == *s,
                     LibraryViewTab::Collection(cid) => {
                         !g.hidden && g.collections.iter().any(|c| c == cid)
+                    }
+                    LibraryViewTab::SmartPlaylist(spid) => self
+                        .config
+                        .smart_playlists
+                        .iter()
+                        .find(|sp| sp.id == *spid)
+                        .is_some_and(|sp| sp.matches(g, &self.info_cache, now_epoch())),
+                    LibraryViewTab::PlayNext => {
+                        !g.hidden && self.config.play_next_queue.iter().any(|qid| qid == &g.id)
                     }
                     LibraryViewTab::Drive(d) => !g.hidden && g.drive.eq_ignore_ascii_case(d),
                 };
@@ -1753,17 +1943,43 @@ impl OLauncherApp {
             }
         }
 
-        // Monitor running processes
+        // Monitor running processes (with 90s PID discovery & lifetime latching for URI/Store launches)
         let mut finished = Vec::new();
         for (idx, proc) in self.running_procs.iter_mut().enumerate() {
             if proc.is_uri_handoff {
-                if proc.started_at.elapsed().as_secs() >= URI_HANDOFF_SECS {
-                    finished.push((
-                        idx,
-                        proc.info.game_id.clone(),
-                        proc.info.title.clone(),
-                        0u64,
-                    ));
+                if proc.latched_pid {
+                    if proc.last_pid_poll.elapsed() >= Duration::from_secs(1) {
+                        proc.last_pid_poll = Instant::now();
+                        let alive = proc
+                            .info
+                            .pid
+                            .is_some_and(crate::launcher::is_process_alive);
+                        if !alive {
+                            let elapsed = proc.started_at.elapsed().as_secs();
+                            finished.push((
+                                idx,
+                                proc.info.game_id.clone(),
+                                proc.info.title.clone(),
+                                elapsed,
+                            ));
+                        }
+                    }
+                } else if proc.last_pid_poll.elapsed() >= Duration::from_secs(1) {
+                    proc.last_pid_poll = Instant::now();
+                    if let Some(pid) = crate::launcher::find_running_game_pid(
+                        proc.install_dir.as_deref(),
+                        proc.exe_name.as_deref(),
+                    ) {
+                        proc.info.pid = Some(pid);
+                        proc.latched_pid = true;
+                    } else if proc.started_at.elapsed().as_secs() >= URI_DISCOVERY_SECS {
+                        finished.push((
+                            idx,
+                            proc.info.game_id.clone(),
+                            proc.info.title.clone(),
+                            0u64,
+                        ));
+                    }
                 }
             } else if let Some(ref mut child) = proc.child {
                 match child.try_wait() {
@@ -1789,40 +2005,166 @@ impl OLauncherApp {
             }
         }
         if !finished.is_empty() {
+            let (ov_fps, ov_low, ov_samples) = self
+                .overlay_shared
+                .lock()
+                .map(|g| {
+                    (
+                        g.status.metrics.fps_avg,
+                        g.status.metrics.low_1pct,
+                        g.status.metrics.sample_count,
+                    )
+                })
+                .unwrap_or((0.0, 0.0, 0));
             for (idx, gid, title, elapsed) in finished.into_iter().rev() {
-                self.running_procs.remove(idx);
-                if elapsed >= 10
-                    && let Some(g) = self.library.games.iter_mut().find(|g| g.id == gid)
-                {
-                    g.playtime_secs += elapsed;
-                    self.mark_library_dirty();
-                    self.profile.total_sessions_tracked =
-                        self.profile.total_sessions_tracked.saturating_add(1);
-                    let mins = (elapsed / 60).max(1);
-                    let play_xp = (mins * 4).min(400);
-                    let _ = grant_xp(
-                        &mut self.profile,
-                        play_xp,
-                        format!("Played {title} ({mins}m)"),
-                    );
-                    record_play_session(
-                        &mut self.profile,
-                        &title,
-                        now_epoch().saturating_sub(elapsed),
-                        elapsed,
-                        play_xp,
-                    );
-                    self.mark_profile_dirty();
-                    if elapsed >= 60 {
-                        self.toast(format!(
-                            "Closed {title} (+{}m, +{play_xp} XP)",
-                            elapsed / 60
-                        ));
+                let mut exited = self.running_procs.remove(idx);
+                if exited.boosted_power {
+                    crate::orchestrator::leave_boost_power_plan(&self.storage.root);
+                }
+                if let Some(mut c) = exited.companion_child.take() {
+                    thread::spawn(move || {
+                        crate::orchestrator::close_companion_gracefully(&mut c);
+                    });
+                }
+                let mut game_notes = String::new();
+                let mut post_exe = String::new();
+                let mut post_args = String::new();
+                let mut post_unc = false;
+                let mut queue_vault = false;
+                if let Some(g) = self.library.games.iter_mut().find(|g| g.id == gid) {
+                    game_notes = g.notes.clone();
+                    post_exe = g.launch_profile.post_exit_exe.clone();
+                    post_args = g.launch_profile.post_exit_args.clone();
+                    post_unc = g.launch_profile.allow_unc_companion;
+                    queue_vault = g.auto_backup_saves
+                        && g.save_dir_confirmed
+                        && !g.save_dir.trim().is_empty();
+                    if elapsed >= 10 {
+                        g.playtime_secs += elapsed;
+                        self.mark_library_dirty();
+                        self.profile.total_sessions_tracked =
+                            self.profile.total_sessions_tracked.saturating_add(1);
+                        let mins = (elapsed / 60).max(1);
+                        let play_xp = (mins * 4).min(400);
+                        let _ = grant_xp(
+                            &mut self.profile,
+                            play_xp,
+                            format!("Played {title} ({mins}m)"),
+                        );
+                        record_play_session(
+                            &mut self.profile,
+                            &title,
+                            now_epoch().saturating_sub(elapsed),
+                            elapsed,
+                            play_xp,
+                        );
+                        self.mark_profile_dirty();
+                        if elapsed >= 60 {
+                            self.toast(format!(
+                                "Closed {title} (+{}m, +{play_xp} XP)",
+                                elapsed / 60
+                            ));
+                        }
                     }
+                }
+                if self.journal.record_session(
+                    &gid,
+                    &title,
+                    now_epoch().saturating_sub(elapsed),
+                    elapsed,
+                    (ov_fps > 0.0).then_some(ov_fps),
+                    (ov_low > 0.0).then_some(ov_low),
+                    ov_samples,
+                    &game_notes,
+                ) {
+                    self.journal_dirty = true;
+                }
+                if !post_exe.trim().is_empty()
+                    && let Err(e) =
+                        crate::orchestrator::spawn_companion(&post_exe, &post_args, post_unc)
+                {
+                    self.toast_err(e);
+                }
+                if queue_vault {
+                    self.pending_auto_vaults.push((
+                        gid,
+                        Instant::now() + Duration::from_secs(AUTO_SNAPSHOT_FLUSH_DELAY_SECS),
+                    ));
                 }
             }
             self.rebuild_running_ids();
             self.check_progression();
+        }
+
+        // Flush delayed post-exit auto-backups on a background thread
+        if !self.pending_auto_vaults.is_empty() && self.vault_op_rx.is_none() {
+            let now = Instant::now();
+            if let Some(pos) = self.pending_auto_vaults.iter().position(|(_, due)| now >= *due) {
+                let (gid, _) = self.pending_auto_vaults.remove(pos);
+                if !self.running_ids.contains(&gid)
+                    && let Some(g) = self.library.games.iter().find(|g| g.id == gid)
+                    && g.save_dir_confirmed
+                    && !g.save_dir.trim().is_empty()
+                {
+                    let data_dir = self.storage.root.clone();
+                    let ol_root = self.storage.root.clone();
+                    let save_dir = PathBuf::from(&g.save_dir);
+                    let title = g.title.clone();
+                    let sync_dir = (!self.config.save_vault_sync_dir.trim().is_empty())
+                        .then(|| PathBuf::from(self.config.save_vault_sync_dir.trim()));
+                    let (tx, rx) = unbounded();
+                    self.vault_op_rx = Some(rx);
+                    thread::spawn(move || {
+                        let res = create_snapshot(
+                            &data_dir,
+                            &ol_root,
+                            &gid,
+                            &save_dir,
+                            "Auto-backup on exit",
+                            false,
+                            sync_dir.as_deref(),
+                        )
+                        .map(|s| {
+                            format!(
+                                "Saved vault backup for {title} ({} files)",
+                                s.file_count
+                            )
+                        });
+                        let _ = tx.send(res);
+                    });
+                }
+            }
+        }
+        if let Some(ref rx) = self.vault_op_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.vault_op_rx = None;
+            self.cached_vault_bytes = total_vault_bytes(&self.storage.root);
+            if let Some(ref oid) = self.detail_open_id {
+                self.detail_manifest = load_manifest(&self.storage.root, oid);
+            }
+            match res {
+                Ok(msg) => self.toast(msg),
+                Err(e) => {
+                    self.audio.play(UiSound::Error, &self.config.audio);
+                    self.toast_err(e);
+                }
+            }
+        }
+        if let Some(ref rx) = self.detail_async_rx
+            && let Ok((gid, vars, caps)) = rx.try_recv()
+        {
+            self.detail_async_rx = None;
+            if self.detail_cached_id.as_deref() == Some(gid.as_str()) {
+                self.detail_auto_variants = vars;
+                self.detail_captures = caps;
+            }
+        }
+        if let Some(ref rx) = self.config_lab_rx
+            && let Ok(files) = rx.try_recv()
+        {
+            self.config_lab_rx = None;
+            self.config_lab_files = files;
         }
 
         self.poll_relocate();
@@ -1836,7 +2178,11 @@ impl OLauncherApp {
         } else {
             Duration::from_millis(900)
         };
-        if (self.config_dirty || self.library_dirty || self.profile_dirty || self.info_cache_dirty)
+        if (self.config_dirty
+            || self.library_dirty
+            || self.profile_dirty
+            || self.journal_dirty
+            || self.info_cache_dirty)
             && self.last_save.elapsed() > retry_interval
         {
             self.flush_saves();
@@ -1877,6 +2223,12 @@ impl OLauncherApp {
                 Err(e) => any_err = Some(format!("Info cache save failed: {e}")),
             }
         }
+        if self.journal_dirty {
+            match self.journal.save(&self.storage.root.join("sessions.json")) {
+                Ok(()) => self.journal_dirty = false,
+                Err(e) => any_err = Some(format!("Journal save failed: {e}")),
+            }
+        }
         self.last_save = Instant::now();
         if let Some(msg) = any_err {
             let should_toast = self
@@ -1902,25 +2254,32 @@ impl OLauncherApp {
             || self.info_open_id.is_some()
             || self.cleanup_state.open
             || self.update_modal_open
-            || self.roulette.open;
+            || self.roulette.open
+            || self.sp_builder_open
+            || self.config_lab_open;
         let modal_open = self.palette_open || other_modal_open;
-        let typing = ctx.egui_wants_keyboard_input();
+        let capturing_hotkey = crate::hotkey::is_capturing_hotkey(ctx);
+        let typing = ctx.egui_wants_keyboard_input() || capturing_hotkey;
         let (f11, ctrl_k, ctrl_f, ctrl_r, ctrl_comma, esc, left, right, enter, fav_key, tab_key) =
-            ctx.input(|i| {
-                (
-                    i.key_pressed(egui::Key::F11),
-                    i.modifiers.ctrl && i.key_pressed(egui::Key::K),
-                    i.modifiers.ctrl && i.key_pressed(egui::Key::F),
-                    i.modifiers.ctrl && i.key_pressed(egui::Key::R),
-                    i.modifiers.ctrl && i.key_pressed(egui::Key::Comma),
-                    i.key_pressed(egui::Key::Escape),
-                    !typing && i.key_pressed(egui::Key::ArrowLeft),
-                    !typing && i.key_pressed(egui::Key::ArrowRight),
-                    !typing && i.key_pressed(egui::Key::Enter),
-                    !typing && i.key_pressed(egui::Key::F),
-                    !typing && i.key_pressed(egui::Key::Tab),
-                )
-            });
+            if capturing_hotkey {
+                (false, false, false, false, false, false, false, false, false, false, false)
+            } else {
+                ctx.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::F11),
+                        i.modifiers.ctrl && i.key_pressed(egui::Key::K),
+                        i.modifiers.ctrl && i.key_pressed(egui::Key::F),
+                        i.modifiers.ctrl && i.key_pressed(egui::Key::R),
+                        i.modifiers.ctrl && i.key_pressed(egui::Key::Comma),
+                        i.key_pressed(egui::Key::Escape),
+                        !typing && i.key_pressed(egui::Key::ArrowLeft),
+                        !typing && i.key_pressed(egui::Key::ArrowRight),
+                        !typing && i.key_pressed(egui::Key::Enter),
+                        !typing && i.key_pressed(egui::Key::F),
+                        !typing && i.key_pressed(egui::Key::Tab),
+                    )
+                })
+            };
 
         if f11 && !modal_open {
             self.immersive_mode = !self.immersive_mode;
@@ -1937,7 +2296,6 @@ impl OLauncherApp {
         if ctrl_k && !other_modal_open {
             self.palette_open = !self.palette_open;
             if self.palette_open {
-                self.palette_just_opened = true;
                 self.palette_selected_idx = 0;
                 self.palette_query.clear();
                 self.profile.total_palette_uses = self.profile.total_palette_uses.saturating_add(1);
@@ -1958,7 +2316,7 @@ impl OLauncherApp {
             self.immersive_mode = false;
             self.quick_menu_open = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-            self.page = ActivePage::Settings;
+            self.page = ActivePage::AppSettings;
             self.audio.play(UiSound::Tab, &self.config.audio);
         }
 
@@ -2082,7 +2440,6 @@ impl OLauncherApp {
                     } else if !other_modal_open {
                         self.palette_open = !self.palette_open;
                         if self.palette_open {
-                            self.palette_just_opened = true;
                             self.palette_selected_idx = 0;
                             self.palette_query.clear();
                         }
@@ -2091,13 +2448,57 @@ impl OLauncherApp {
                 }
                 NavEvent::Search if !other_modal_open => {
                     self.palette_open = true;
-                    self.palette_just_opened = true;
                     self.palette_selected_idx = 0;
                     self.palette_query.clear();
                     self.audio.play(UiSound::ModalOpen, &self.config.audio);
                 }
                 NavEvent::TabNext if !modal_open => self.cycle_tab(1),
                 NavEvent::TabPrev if !modal_open => self.cycle_tab(-1),
+                NavEvent::Up if !modal_open && !self.quick_menu_open && !filtered_indices.is_empty() => {
+                    let step = if self.immersive_mode { 1 } else { 4 };
+                    self.immersive_focus = self.immersive_focus.saturating_sub(step);
+                    if !self.immersive_mode {
+                        let id = self.library.games[filtered_indices[self.immersive_focus]]
+                            .id
+                            .clone();
+                        self.selected_game_id = Some(id);
+                    }
+                    self.audio.play(UiSound::Hover, &self.config.audio);
+                }
+                NavEvent::Down if !modal_open && !self.quick_menu_open && !filtered_indices.is_empty() => {
+                    let step = if self.immersive_mode { 1 } else { 4 };
+                    self.immersive_focus =
+                        (self.immersive_focus + step).min(filtered_indices.len() - 1);
+                    if !self.immersive_mode {
+                        let id = self.library.games[filtered_indices[self.immersive_focus]]
+                            .id
+                            .clone();
+                        self.selected_game_id = Some(id);
+                    }
+                    self.audio.play(UiSound::Hover, &self.config.audio);
+                }
+                NavEvent::PageNext if !modal_open && !self.immersive_mode => {
+                    self.page = match self.page {
+                        ActivePage::Library => ActivePage::DriveRadar,
+                        ActivePage::DriveRadar => ActivePage::Profile,
+                        ActivePage::Profile => ActivePage::Overlay,
+                        ActivePage::Overlay => ActivePage::Settings,
+                        ActivePage::Settings => ActivePage::AppSettings,
+                        ActivePage::AppSettings => ActivePage::Library,
+                    };
+                    self.audio.play(UiSound::Tab, &self.config.audio);
+                }
+                NavEvent::PagePrev if !modal_open && !self.immersive_mode => {
+                    self.page = match self.page {
+                        ActivePage::Library => ActivePage::AppSettings,
+                        ActivePage::DriveRadar => ActivePage::Library,
+                        ActivePage::Profile => ActivePage::DriveRadar,
+                        ActivePage::Overlay => ActivePage::Profile,
+                        ActivePage::Settings => ActivePage::Overlay,
+                        ActivePage::AppSettings => ActivePage::Settings,
+                    };
+                    self.audio.play(UiSound::Tab, &self.config.audio);
+                }
                 _ => {}
             }
         }
@@ -2329,6 +2730,13 @@ impl eframe::App for OLauncherApp {
             if act.start_scan {
                 self.start_scan();
             }
+            if act.toggle_overlay {
+                if let Ok(mut g) = self.overlay_shared.lock() {
+                    g.config = self.config.overlay.clone();
+                    g.toggle_request = g.toggle_request.wrapping_add(1);
+                }
+                self.audio.play(UiSound::Toggle, &self.config.audio);
+            }
             if act.open_profile {
                 self.page = ActivePage::Profile;
             }
@@ -2342,6 +2750,7 @@ impl eframe::App for OLauncherApp {
                 self.audio.play(UiSound::Back, &self.config.audio);
             }
             if act.quit_app {
+                self.allow_real_quit = true;
                 self.flush_saves();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -2378,7 +2787,8 @@ impl eframe::App for OLauncherApp {
                                 .font(semi_font(16.0))
                                 .color(rgb(theme.text)),
                         );
-                        ui.add_space(16.0);
+                        ui.add_space(10.0);
+                        let compact_nav = ctx.content_rect().width() < 1040.0;
                         if pill_button(
                             ui,
                             "Library",
@@ -2393,7 +2803,7 @@ impl eframe::App for OLauncherApp {
                         }
                         if pill_button(
                             ui,
-                            "Drive Radar",
+                            if compact_nav { "Radar" } else { "Drive Radar" },
                             self.page == ActivePage::DriveRadar,
                             &theme,
                             Some([246, 198, 86]),
@@ -2406,7 +2816,11 @@ impl eframe::App for OLauncherApp {
                         }
                         if pill_button(
                             ui,
-                            &format!("Profile · Lv.{cur_lvl}"),
+                            &if compact_nav {
+                                format!("Lv.{cur_lvl}")
+                            } else {
+                                format!("Profile · Lv.{cur_lvl}")
+                            },
                             self.page == ActivePage::Profile,
                             &theme,
                             Some(theme.accent_secondary),
@@ -2427,12 +2841,11 @@ impl eframe::App for OLauncherApp {
                         {
                             self.page = ActivePage::Settings;
                             self.saved_themes = self.storage.list_custom_themes();
-                            self.cached_art_bytes = self.storage.art_cache_size_bytes();
                             self.audio.play(UiSound::Tab, &self.config.audio);
                         }
                         if pill_button(
                             ui,
-                            "Overlay · Beta",
+                            if compact_nav { "Overlay" } else { "Overlay · Beta" },
                             self.page == ActivePage::Overlay,
                             &theme,
                             Some(theme.accent_secondary),
@@ -2448,6 +2861,34 @@ impl eframe::App for OLauncherApp {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let has_update = matches!(
+                                self.update_phase,
+                                UpdatePhase::Available(_) | UpdatePhase::Ready { .. }
+                            );
+                            let gear_resp = icon_button(
+                                ui,
+                                IconKind::Gear,
+                                if has_update {
+                                    "Settings & Updates (Update available!)"
+                                } else {
+                                    "Settings & Updates (Ctrl+,)"
+                                },
+                                30.0,
+                                self.page == ActivePage::AppSettings,
+                                &theme,
+                            );
+                            if has_update {
+                                let dot = egui::Pos2::new(
+                                    gear_resp.rect.right() - 5.0,
+                                    gear_resp.rect.top() + 5.0,
+                                );
+                                ui.painter().circle_filled(dot, 3.8, rgb([106, 240, 178]));
+                            }
+                            if gear_resp.clicked() {
+                                self.page = ActivePage::AppSettings;
+                                self.cached_art_bytes = self.storage.art_cache_size_bytes();
+                                self.audio.play(UiSound::Tab, &self.config.audio);
+                            }
                             if icon_button(
                                 ui,
                                 IconKind::Expand,
@@ -2494,7 +2935,6 @@ impl eframe::App for OLauncherApp {
                             .clicked()
                             {
                                 self.palette_open = true;
-                                self.palette_just_opened = true;
                                 self.palette_selected_idx = 0;
                                 self.palette_query.clear();
                                 self.profile.total_palette_uses =
@@ -2606,6 +3046,7 @@ impl eframe::App for OLauncherApp {
                                     ui,
                                     &self.config,
                                     &self.cached_stats,
+                                    &self.cached_sp_counts,
                                     &self.drives,
                                     &mut self.active_tab,
                                     &mut actions,
@@ -2628,9 +3069,21 @@ impl eframe::App for OLauncherApp {
                             let mut do_fetch = false;
                             let mut do_pick_cover = false;
                             let mut do_pick_hero = false;
+                            let mut do_pick_logo = false;
+                            let mut do_toggle_queue = false;
+                            let mut do_pick_save_dir = false;
+                            let mut do_vault_snap = false;
+                            let mut do_vault_verify: Option<String> = None;
+                            let mut do_vault_restore: Option<String> = None;
+                            let mut do_open_config_lab = false;
                             let mut do_remove = false;
                             let is_running = self.running_ids.contains(&open_id);
                             let has_key = !self.config.steamgriddb_api_key.trim().is_empty();
+                            let in_play_next = self
+                                .config
+                                .play_next_queue
+                                .iter()
+                                .any(|qid| qid == &open_id);
 
                             egui::Panel::right("detail_drawer")
                                 .exact_size((screen.width() * 0.32).clamp(280.0, 342.0))
@@ -2645,11 +3098,20 @@ impl eframe::App for OLauncherApp {
                                 )
                                 .show(ui, |ui| {
                                     if self.detail_cached_id.as_deref() != Some(&open_id) {
-                                        self.detail_auto_variants =
-                                            detect_auto_variants(&self.library.games[pos]);
-                                        self.detail_captures =
-                                            find_game_captures(&self.library.games[pos]);
+                                        self.detail_auto_variants.clear();
+                                        self.detail_captures.clear();
                                         self.detail_cached_id = Some(open_id.clone());
+                                        self.detail_manifest =
+                                            load_manifest(&self.storage.root, &open_id);
+                                        let g_clone = self.library.games[pos].clone();
+                                        let gid_clone = open_id.clone();
+                                        let (tx, rx) = unbounded();
+                                        self.detail_async_rx = Some(rx);
+                                        thread::spawn(move || {
+                                            let vars = detect_auto_variants(&g_clone);
+                                            let caps = find_game_captures(&g_clone);
+                                            let _ = tx.send((gid_clone, vars, caps));
+                                        });
                                     }
                                     let game = &mut self.library.games[pos];
                                     let da = render_detail_drawer(
@@ -2658,6 +3120,8 @@ impl eframe::App for OLauncherApp {
                                         &self.config.collections,
                                         is_running,
                                         has_key,
+                                        in_play_next,
+                                        &self.detail_manifest,
                                         &self.detail_auto_variants,
                                         &self.detail_captures,
                                         &mut self.detail_tags_draft,
@@ -2675,6 +3139,13 @@ impl eframe::App for OLauncherApp {
                                     do_fetch = da.fetch_sgdb;
                                     do_pick_cover = da.pick_cover;
                                     do_pick_hero = da.pick_hero;
+                                    do_pick_logo = da.pick_logo;
+                                    do_toggle_queue = da.toggle_play_next;
+                                    do_pick_save_dir = da.pick_save_dir;
+                                    do_vault_snap = da.vault_snapshot;
+                                    do_vault_verify = da.vault_verify;
+                                    do_vault_restore = da.vault_restore;
+                                    do_open_config_lab = da.open_config_lab;
                                     do_remove = da.remove_entry;
                                     if let Some(v) = da.launch_variant {
                                         // Store temporarily in local via direct launch below
@@ -2760,6 +3231,126 @@ impl eframe::App for OLauncherApp {
                                     Some(p.to_string_lossy().to_string());
                                 self.art.invalidate_game(&open_id);
                                 self.mark_library_dirty();
+                            }
+                            if do_pick_logo
+                                && let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("Transparent Logos", &["png", "webp"])
+                                    .pick_file()
+                            {
+                                self.library.games[pos].logo_path =
+                                    Some(p.to_string_lossy().to_string());
+                                self.art.invalidate_game(&open_id);
+                                self.mark_library_dirty();
+                            }
+                            if do_toggle_queue {
+                                if let Some(qi) = self
+                                    .config
+                                    .play_next_queue
+                                    .iter()
+                                    .position(|id| id == &open_id)
+                                {
+                                    self.config.play_next_queue.remove(qi);
+                                    self.toast("Removed from Play Next queue.");
+                                } else {
+                                    self.config.play_next_queue.push(open_id.clone());
+                                    self.toast("Added to Play Next queue.");
+                                }
+                                self.config_dirty = true;
+                                self.sp_version = self.sp_version.wrapping_add(1);
+                                self.audio.play(UiSound::Toggle, &self.config.audio);
+                            }
+                            if do_pick_save_dir
+                                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                            {
+                                self.library.games[pos].save_dir =
+                                    dir.to_string_lossy().to_string();
+                                self.library.games[pos].save_dir_confirmed = false;
+                                self.mark_library_dirty();
+                            }
+                            if do_vault_snap && self.vault_op_rx.is_none() {
+                                let g = &self.library.games[pos];
+                                let data_dir = self.storage.root.clone();
+                                let ol_root = self.storage.root.clone();
+                                let gid = open_id.clone();
+                                let save_dir = PathBuf::from(&g.save_dir);
+                                let sync_dir = (!self.config.save_vault_sync_dir.trim().is_empty())
+                                    .then(|| PathBuf::from(self.config.save_vault_sync_dir.trim()));
+                                let (tx, rx) = unbounded();
+                                self.vault_op_rx = Some(rx);
+                                thread::spawn(move || {
+                                    let res = create_snapshot(
+                                        &data_dir,
+                                        &ol_root,
+                                        &gid,
+                                        &save_dir,
+                                        "Manual Snapshot",
+                                        false,
+                                        sync_dir.as_deref(),
+                                    )
+                                    .map(|s| {
+                                        format!("Vault snapshot saved ({} files).", s.file_count)
+                                    });
+                                    let _ = tx.send(res);
+                                });
+                            }
+                            if let Some(snap_id) = do_vault_verify
+                                && self.vault_op_rx.is_none()
+                                && let Some(snap) = self
+                                    .detail_manifest
+                                    .snapshots
+                                    .iter()
+                                    .find(|s| s.id == snap_id)
+                                    .cloned()
+                            {
+                                let data_dir = self.storage.root.clone();
+                                let (tx, rx) = unbounded();
+                                self.vault_op_rx = Some(rx);
+                                thread::spawn(move || {
+                                    let res = verify_snapshot(&data_dir, &snap)
+                                        .map(|()| "Vault snapshot SHA-256 verification passed!".to_string());
+                                    let _ = tx.send(res);
+                                });
+                            }
+                            if let Some(snap_id) = do_vault_restore
+                                && self.vault_op_rx.is_none()
+                            {
+                                let data_dir = self.storage.root.clone();
+                                let ol_root = self.storage.root.clone();
+                                let gid = open_id.clone();
+                                let (tx, rx) = unbounded();
+                                self.vault_op_rx = Some(rx);
+                                thread::spawn(move || {
+                                    let res = restore_snapshot(
+                                        &data_dir, &ol_root, &gid, &snap_id, false,
+                                    )
+                                    .map(|_| {
+                                        "Save restored (pre-restore safety backup created)."
+                                            .to_string()
+                                    });
+                                    let _ = tx.send(res);
+                                });
+                            }
+                            if do_open_config_lab {
+                                let g = &self.library.games[pos];
+                                let title = g.title.clone();
+                                let install = g.install_dir.as_deref().map(PathBuf::from);
+                                self.config_lab_open = true;
+                                self.config_lab_game_title = title.clone();
+                                self.config_lab_files.clear();
+                                self.config_lab_selected = None;
+                                self.config_lab_orig_text.clear();
+                                self.config_lab_raw_draft.clear();
+                                self.config_lab_ini_entries.clear();
+                                self.config_lab_ini_drafts.clear();
+                                self.config_lab_error = None;
+                                let (tx, rx) = unbounded();
+                                self.config_lab_rx = Some(rx);
+                                thread::spawn(move || {
+                                    let _ = tx.send(discover_game_configs(
+                                        &title,
+                                        install.as_deref(),
+                                    ));
+                                });
                             }
                             if do_remove {
                                 self.library.games.remove(pos);
@@ -2888,6 +3479,21 @@ impl eframe::App for OLauncherApp {
                         self.mark_library_dirty();
                         self.toast("Deleted collection.");
                     }
+                    if actions.open_smart_playlist_builder {
+                        self.sp_builder_open = true;
+                        self.sp_builder_name.clear();
+                        self.sp_builder_rules.clear();
+                        self.audio.play(UiSound::ModalOpen, &self.config.audio);
+                    }
+                    if let Some(spid) = actions.delete_smart_playlist {
+                        self.config.smart_playlists.retain(|sp| sp.id != spid);
+                        if self.active_tab == LibraryViewTab::SmartPlaylist(spid) {
+                            self.active_tab = LibraryViewTab::All;
+                        }
+                        self.config_dirty = true;
+                        self.sp_version = self.sp_version.wrapping_add(1);
+                        self.toast("Deleted smart playlist.");
+                    }
                     if actions.start_scan {
                         self.start_scan();
                     }
@@ -2908,14 +3514,20 @@ impl eframe::App for OLauncherApp {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 18)))
                         .show(ui, |ui| {
-                            let radar = build_drive_radar(&self.drives, &self.library.games);
+                            let rkey = (self.library_version, self.drives.len());
+                            if self.cached_radar_key != rkey {
+                                self.cached_radar =
+                                    build_drive_radar(&self.drives, &self.library.games);
+                                self.cached_radar_key = rkey;
+                            }
                             let dact = render_drive_radar_view(
                                 ui,
-                                &radar,
+                                &self.cached_radar,
                                 &self.drives,
                                 &self.library.games,
                                 &mut self.relocate_targets,
                                 self.relocate_progress.as_ref(),
+                                self.cached_vault_bytes,
                                 &theme,
                             );
                             match dact {
@@ -2939,7 +3551,7 @@ impl eframe::App for OLauncherApp {
                                             .find(|d| d.letter.eq_ignore_ascii_case(&target_drive))
                                             .cloned(),
                                     ) {
-                                        match start_relocate_job(g.clone(), d) {
+                                        match start_relocate_job(g.clone(), d, &self.storage.root) {
                                             Ok(rx) => {
                                                 self.relocate_rx = Some(rx);
                                                 self.toast(format!(
@@ -2968,10 +3580,14 @@ impl eframe::App for OLauncherApp {
                                 &mut self.profile,
                                 &self.cached_snapshot,
                                 &self.config,
+                                &self.library.games,
+                                &self.journal,
+                                &mut self.blender,
                                 self.ach_sync_rx.is_some(),
                                 &mut self.ach_search,
                                 &mut self.ach_status,
                                 &mut self.ach_cat,
+                                &mut self.ach_page,
                             );
                             if pact.dirty_profile {
                                 self.mark_profile_dirty();
@@ -2988,9 +3604,50 @@ impl eframe::App for OLauncherApp {
                             if pact.export_card {
                                 self.export_profile_card();
                             }
-                            if pact.open_settings_tab {
+                            if let Some(ctab) = pact.open_customize_tab {
                                 self.page = ActivePage::Settings;
-                                self.settings_tab = SettingsTab::Scanner;
+                                self.settings_tab = ctab;
+                                self.audio.play(UiSound::Tab, &self.config.audio);
+                            }
+                            if pact.export_journal_csv
+                                && let Some(p) = rfd::FileDialog::new()
+                                    .set_file_name("olauncher_sessions.csv")
+                                    .add_filter("CSV", &["csv"])
+                                    .save_file()
+                            {
+                                match std::fs::write(&p, self.journal.export_csv()) {
+                                    Ok(()) => self.toast(format!("Exported journal CSV to {}", p.display())),
+                                    Err(e) => self.toast_err(format!("Failed exporting CSV: {e}")),
+                                }
+                            }
+                            if pact.export_journal_json
+                                && let Some(p) = rfd::FileDialog::new()
+                                    .set_file_name("olauncher_sessions.json")
+                                    .add_filter("JSON", &["json"])
+                                    .save_file()
+                            {
+                                match self
+                                    .journal
+                                    .export_privacy_json()
+                                    .and_then(|j| std::fs::write(&p, j).map_err(|e| e.to_string()))
+                                {
+                                    Ok(()) => self.toast(format!("Exported journal JSON to {}", p.display())),
+                                    Err(e) => self.toast_err(format!("Failed exporting JSON: {e}")),
+                                }
+                            }
+                            if let Some(summary) = pact.export_rewind {
+                                match crate::ui::rewind_view::export_rewind_card_png(
+                                    &summary,
+                                    &self.profile.username,
+                                    &self.config.theme,
+                                ) {
+                                    Ok(p) => self.toast(format!("Saved Rewind card to {}", p.display())),
+                                    Err(e) => self.toast_err(e),
+                                }
+                            }
+                            if pact.open_settings_tab {
+                                self.page = ActivePage::AppSettings;
+                                self.app_settings_tab = AppSettingsTab::ScannerIntegrations;
                                 self.audio.play(UiSound::Tab, &self.config.audio);
                             }
                             if pact.back_to_library {
@@ -3012,27 +3669,41 @@ impl eframe::App for OLauncherApp {
                         .map(|g| g.hardware.clone())
                         .unwrap_or_default();
                     let selected_id = self.overlay_game_id.clone();
-                    let mut overlay_games: Vec<GameEntry> = self
-                        .library
-                        .games
-                        .iter()
-                        .filter(|g| g.installed && !g.hidden)
-                        .cloned()
-                        .collect();
-                    if let Some(ref sid) = selected_id
-                        && !overlay_games.iter().any(|g| &g.id == sid)
-                        && let Some(g) = self.library.games.iter().find(|g| &g.id == sid)
-                    {
-                        overlay_games.push(g.clone());
+                    let og_key = (
+                        self.library_version,
+                        self.running_ids.len(),
+                        selected_id.clone(),
+                    );
+                    if self.cached_overlay_games_key != og_key {
+                        let mut idxs: Vec<usize> = self
+                            .library
+                            .games
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, g)| g.installed && !g.hidden)
+                            .map(|(i, _)| i)
+                            .collect();
+                        if let Some(ref sid) = selected_id
+                            && !idxs.iter().any(|&i| self.library.games[i].id == *sid)
+                            && let Some(pos) =
+                                self.library.games.iter().position(|g| g.id == *sid)
+                        {
+                            idxs.push(pos);
+                        }
+                        let running_ids_ref = &self.running_ids;
+                        let games_ref = &self.library.games;
+                        idxs.sort_by(|&a, &b| {
+                            let ga = &games_ref[a];
+                            let gb = &games_ref[b];
+                            running_ids_ref
+                                .contains(&gb.id)
+                                .cmp(&running_ids_ref.contains(&ga.id))
+                                .then_with(|| gb.last_played_epoch.cmp(&ga.last_played_epoch))
+                                .then_with(|| ga.title.to_lowercase().cmp(&gb.title.to_lowercase()))
+                        });
+                        self.cached_overlay_games = idxs;
+                        self.cached_overlay_games_key = og_key;
                     }
-                    let running_ids_ref = &self.running_ids;
-                    overlay_games.sort_by(|a, b| {
-                        running_ids_ref
-                            .contains(&b.id)
-                            .cmp(&running_ids_ref.contains(&a.id))
-                            .then_with(|| b.last_played_epoch.cmp(&a.last_played_epoch))
-                            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                    });
                     let tracked_label = self.running_procs.first().map(|p| p.info.title.clone());
                     let tools_dir_display = self
                         .storage
@@ -3052,6 +3723,10 @@ impl eframe::App for OLauncherApp {
                     let mut oact = OverlayActions::default();
                     {
                         let overlay_cfg = &mut self.config.overlay;
+                        let overlay_tab = &mut self.overlay_tab;
+                        let overlay_search = &mut self.overlay_game_search;
+                        let games_slice = &self.library.games;
+                        let game_indices = &self.cached_overlay_games;
                         let theme_ref = &self.config.theme;
                         egui::CentralPanel::default()
                             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 18)))
@@ -3061,7 +3736,8 @@ impl eframe::App for OLauncherApp {
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         let input = OverlayViewInput {
-                                            games: &overlay_games,
+                                            games: games_slice,
+                                            game_indices,
                                             selected_game_id: selected_id.as_deref(),
                                             tracked_label: tracked_label.as_deref(),
                                             status: &overlay_status,
@@ -3074,8 +3750,14 @@ impl eframe::App for OLauncherApp {
                                             presentmon_version_hint: &pm_hint,
                                             language_label,
                                         };
-                                        oact =
-                                            render_overlay_view(ui, overlay_cfg, &input, theme_ref);
+                                        oact = render_overlay_view(
+                                            ui,
+                                            overlay_cfg,
+                                            overlay_tab,
+                                            overlay_search,
+                                            &input,
+                                            theme_ref,
+                                        );
                                     });
                             });
                     }
@@ -3150,19 +3832,6 @@ impl eframe::App for OLauncherApp {
                 ActivePage::Settings => {
                     let best_streak = self.profile.best_streak;
                     let ach_cnt = self.profile.unlocked_achievements.len();
-                    let missing_art_cnt = self.cached_stats.missing_art_count;
-                    let offline_cnt = self.cached_stats.offline_count;
-                    let update_status = self.update_status_line();
-                    let update_installed = crate::updater::is_installed_layout();
-                    let update_ui = UpdateUiState {
-                        version: env!("CARGO_PKG_VERSION"),
-                        status: &update_status,
-                        installed: update_installed,
-                        busy: self.update_busy(),
-                        can_install: update_installed
-                            && matches!(self.update_phase, UpdatePhase::Ready { .. }),
-                        can_download: matches!(self.update_phase, UpdatePhase::Available(_)),
-                    };
                     egui::CentralPanel::default()
                         .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 18)))
                         .show(ui, |ui| {
@@ -3170,31 +3839,15 @@ impl eframe::App for OLauncherApp {
                                 ui,
                                 &mut self.settings_tab,
                                 &mut self.config,
-                                &self.library.games,
-                                &self.drives,
-                                &self.active_gpu_label,
                                 cur_lvl,
                                 best_streak,
                                 ach_cnt,
-                                missing_art_cnt,
-                                offline_cnt,
-                                self.art.loaded_count(),
-                                self.cached_ram_mb,
-                                self.cached_art_bytes,
                                 &self.saved_themes,
                                 &self.storage,
-                                &update_ui,
                                 &mut self.custom_theme_name,
-                                &mut self.reveal_api_key,
-                                &mut self.confirm_reset_profile,
-                                &mut self.new_scan_dir,
-                                &mut self.new_exclude_dir,
                             );
                             if sact.dirty_config {
                                 self.config_dirty = true;
-                            }
-                            if sact.dirty_library {
-                                self.library_version = self.library_version.wrapping_add(1);
                             }
                             if sact.theme_changed {
                                 self.theme_dirty = true;
@@ -3247,68 +3900,165 @@ impl eframe::App for OLauncherApp {
                                 self.mark_profile_dirty();
                                 self.check_progression();
                             }
-                            if let Some(enable) = sact.toggle_autostart {
-                                match set_windows_autostart(enable) {
-                                    Ok(()) => self.toast(if enable {
-                                        "Enabled start with Windows."
-                                    } else {
-                                        "Disabled start with Windows."
-                                    }),
-                                    Err(e) => {
-                                        self.config.start_with_windows = !enable;
-                                        self.audio.play(UiSound::Error, &self.config.audio);
-                                        self.toast_err(e);
-                                    }
-                                }
-                            }
-                            if sact.check_updates {
-                                self.start_update_check(true);
-                            }
-                            if sact.download_update
-                                && let UpdatePhase::Available(release) = self.update_phase.clone()
-                            {
-                                self.update_modal_open = true;
-                                self.start_update_download(release);
-                            }
-                            if sact.install_update {
-                                self.install_update_now(ctx);
-                            }
-                            if let Some(imported) = sact.imported_library {
-                                self.library = imported;
-                                self.mark_library_dirty();
-                                self.check_progression();
-                            }
-                            if sact.reset_profile {
-                                self.profile = ProfileState::default();
-                                self.mark_profile_dirty();
-                                self.toast("Profile progression reset.");
-                            }
-                            if sact.start_scan {
-                                self.start_scan();
-                            }
-                            if sact.start_backfill {
-                                self.start_backfill_manual();
-                            }
-                            if sact.sync_achievements {
-                                self.start_achievement_sync(false);
-                            }
-                            if sact.clear_art_cache {
-                                self.clear_art_cache_and_links();
-                            }
-                            if sact.open_config_dir
-                                && let Err(e) = open::that(&self.storage.root)
-                            {
-                                self.audio.play(UiSound::Error, &self.config.audio);
-                                self.toast_err(format!("Failed opening config folder: {e}"));
-                            }
                             if let Some(msg) = sact.toast {
                                 self.toast(msg);
+                            }
+                            if sact.open_app_settings {
+                                self.page = ActivePage::AppSettings;
+                                self.cached_art_bytes = self.storage.art_cache_size_bytes();
+                                self.audio.play(UiSound::Tab, &self.config.audio);
                             }
                             if sact.back_to_library {
                                 self.page = ActivePage::Library;
                                 self.audio.play(UiSound::Back, &self.config.audio);
                             }
                         });
+                }
+
+                ActivePage::AppSettings => {
+                    let missing_art_cnt = self.cached_stats.missing_art_count;
+                    let offline_cnt = self.cached_stats.offline_count;
+                    let update_status = self.update_status_line();
+                    let update_installed = crate::updater::is_installed_layout();
+                    let update_ui = UpdateUiState {
+                        version: env!("CARGO_PKG_VERSION"),
+                        status: &update_status,
+                        installed: update_installed,
+                        busy: self.update_busy(),
+                        can_install: update_installed
+                            && matches!(self.update_phase, UpdatePhase::Ready { .. }),
+                        can_download: matches!(self.update_phase, UpdatePhase::Available(_)),
+                    };
+                    let overlay_hotkey_ok = self
+                        .overlay_shared
+                        .lock()
+                        .map(|g| g.status.hotkey_ok)
+                        .unwrap_or(false);
+                    let tray_hotkey_ok = self.tray.hotkey_ok();
+                    let scan_running = self.scan_done_rx.is_some();
+                    let mut aact = AppSettingsActions::default();
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(24, 18)))
+                        .show(ui, |ui| {
+                            let inp = AppSettingsInput {
+                                games: &self.library.games,
+                                drives: &self.drives,
+                                hw_profile: &self.hw_profile,
+                                active_gpu_label: &self.active_gpu_label,
+                                missing_art_count: missing_art_cnt,
+                                offline_count: offline_cnt,
+                                loaded_textures: self.art.loaded_count(),
+                                cached_ram_mb: self.cached_ram_mb,
+                                cached_art_bytes: self.cached_art_bytes,
+                                storage: &self.storage,
+                                update: &update_ui,
+                                update_phase: &self.update_phase,
+                                tray_hotkey_ok,
+                                overlay_hotkey_ok,
+                                scan_running,
+                            };
+                            aact = render_app_settings_view(
+                                ui,
+                                &mut self.app_settings_tab,
+                                &mut self.app_settings_ui,
+                                &mut self.config,
+                                &inp,
+                                &mut self.blender,
+                            );
+                        });
+                    if aact.dirty_config {
+                        self.config_dirty = true;
+                        self.tray.set_hotkey(
+                            self.config.global_hotkey_enabled,
+                            &self.config.summon_hotkey,
+                        );
+                        if let Ok(mut g) = self.overlay_shared.lock() {
+                            g.config = self.config.overlay.clone();
+                        }
+                    }
+                    if aact.dirty_library {
+                        self.library_version = self.library_version.wrapping_add(1);
+                    }
+                    if aact.sound_toggle {
+                        self.audio.play(UiSound::Toggle, &self.config.audio);
+                    }
+                    if let Some(enable) = aact.toggle_autostart {
+                        match set_windows_autostart(enable) {
+                            Ok(()) => self.toast(if enable {
+                                "Enabled start with Windows."
+                            } else {
+                                "Disabled start with Windows."
+                            }),
+                            Err(e) => {
+                                self.config.start_with_windows = !enable;
+                                self.audio.play(UiSound::Error, &self.config.audio);
+                                self.toast_err(e);
+                            }
+                        }
+                    }
+                    if aact.check_updates {
+                        self.start_update_check(true);
+                    }
+                    if aact.download_update
+                        && let UpdatePhase::Available(release) = self.update_phase.clone()
+                    {
+                        self.update_modal_open = true;
+                        self.start_update_download(release);
+                    }
+                    if aact.install_update {
+                        self.install_update_now(ctx);
+                    }
+                    if let Some(imported) = aact.imported_library {
+                        self.library = imported;
+                        self.mark_library_dirty();
+                        self.check_progression();
+                    }
+                    if aact.reset_profile {
+                        self.profile = ProfileState::default();
+                        self.mark_profile_dirty();
+                        self.toast("Profile progression reset.");
+                    }
+                    if aact.start_scan {
+                        self.start_scan();
+                    }
+                    if aact.start_backfill {
+                        self.start_backfill_manual();
+                    }
+                    if aact.sync_achievements {
+                        self.start_achievement_sync(false);
+                    }
+                    if aact.clear_art_cache {
+                        self.clear_art_cache_and_links();
+                    }
+                    if aact.open_config_dir
+                        && let Err(e) = open::that(&self.storage.root)
+                    {
+                        self.toast_err(format!("Failed opening data folder: {e}"));
+                    }
+                    if aact.open_updates_dir {
+                        let up_dir = crate::updater::updates_dir();
+                        let _ = std::fs::create_dir_all(&up_dir);
+                        if let Err(e) = open::that(&up_dir) {
+                            self.toast_err(format!("Failed opening updates folder: {e}"));
+                        }
+                    }
+                    if let Some(url) = aact.open_url
+                        && url.starts_with("https://")
+                    {
+                        let _ = open::that(&url);
+                    }
+                    if let Some(msg) = aact.toast {
+                        self.toast(msg);
+                    }
+                    if aact.open_customize {
+                        self.page = ActivePage::Settings;
+                        self.saved_themes = self.storage.list_custom_themes();
+                        self.audio.play(UiSound::Tab, &self.config.audio);
+                    }
+                    if aact.back_to_library {
+                        self.page = ActivePage::Library;
+                        self.audio.play(UiSound::Back, &self.config.audio);
+                    }
                 }
             }
         }
@@ -3511,6 +4261,13 @@ impl eframe::App for OLauncherApp {
                             self.saved_themes = self.storage.list_custom_themes();
                             self.cached_art_bytes = self.storage.art_cache_size_bytes();
                         }
+                        PaletteTab::AppSettings => {
+                            self.immersive_mode = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                            self.page = ActivePage::AppSettings;
+                            self.saved_themes = self.storage.list_custom_themes();
+                            self.cached_art_bytes = self.storage.art_cache_size_bytes();
+                        }
                     }
                 }
                 OverlayPaletteAction::ApplyTheme(name) => {
@@ -3544,22 +4301,26 @@ impl eframe::App for OLauncherApp {
         }
 
         if self.roulette.open {
-            match render_roulette_modal(
+            match render_wheel_roulette_modal(
                 ctx,
                 &mut self.roulette,
                 &self.library.games,
+                &self.info_cache,
+                &self.config.play_next_queue,
                 &self.config.theme,
+                &mut self.art,
+                &mut self.blender,
+                dt,
             ) {
-                RouletteAction::None => {}
-                RouletteAction::Close => {}
-                RouletteAction::TickAudio => {
-                    self.audio.play(UiSound::Hover, &self.config.audio);
+                WheelRouletteAction::None => {}
+                WheelRouletteAction::Sound(snd) => {
+                    self.audio.play(snd, &self.config.audio);
                 }
-                RouletteAction::Launch(id) => {
+                WheelRouletteAction::Launch(id) => {
                     self.roulette.open = false;
                     self.launch_by_id(&id, ctx);
                 }
-                RouletteAction::Inspect(id) => {
+                WheelRouletteAction::Inspect(id) => {
                     self.roulette.open = false;
                     self.open_game_info(&id, false);
                 }
@@ -3568,6 +4329,309 @@ impl eframe::App for OLauncherApp {
 
         if let Some(ref prog) = self.scan_progress {
             render_scan_progress_pill(ctx, prog, &self.config.theme);
+        }
+
+        if self.sp_builder_open {
+            let mut keep = true;
+            let theme = self.config.theme.clone();
+            egui::Window::new("Smart Playlist Builder")
+                .open(&mut keep)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(430.0, 340.0))
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Playlist Name")
+                            .font(body_font(11.5))
+                            .color(rgb(theme.text_muted)),
+                    );
+                    ui.add(egui::TextEdit::singleline(&mut self.sp_builder_name).desired_width(f32::INFINITY));
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "RULES ({}/{MAX_RULES_PER_PLAYLIST})",
+                            self.sp_builder_rules.len()
+                        ))
+                        .font(mono_font(10.0))
+                        .color(rgb(theme.accent)),
+                    );
+                    let mut rm_rule: Option<usize> = None;
+                    for (i, r) in self.sp_builder_rules.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(r.label()).font(body_font(11.5)).color(rgb(theme.text)));
+                            if ui.small_button("x").clicked() {
+                                rm_rule = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = rm_rule {
+                        self.sp_builder_rules.remove(i);
+                    }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    const RULE_KINDS: &[&str] = &[
+                        "Unplayed only",
+                        "Min Playtime (hrs)",
+                        "Max Playtime (hrs)",
+                        "Max HLTB (hrs)",
+                        "Min Size (GB)",
+                        "Max Size (GB)",
+                        "Untouched (days)",
+                        "Has Tag",
+                        "Source is",
+                        "Min Rating (1-5)",
+                        "Completion Status",
+                        "Favorites only",
+                    ];
+                    egui::ComboBox::from_id_salt("sp_rule_kind")
+                        .selected_text(RULE_KINDS[self.sp_builder_rule_kind.min(RULE_KINDS.len() - 1)])
+                        .width(200.0)
+                        .show_ui(ui, |ui| {
+                            for (i, lbl) in RULE_KINDS.iter().enumerate() {
+                                ui.selectable_value(&mut self.sp_builder_rule_kind, i, *lbl);
+                            }
+                        });
+                    match self.sp_builder_rule_kind {
+                        1..=6 | 9 => {
+                            ui.add(egui::DragValue::new(&mut self.sp_builder_rule_num).range(0.0..=5000.0));
+                        }
+                        7 => {
+                            ui.add(egui::TextEdit::singleline(&mut self.sp_builder_rule_text).hint_text("tag name"));
+                        }
+                        8 => {
+                            egui::ComboBox::from_id_salt("sp_rule_src")
+                                .selected_text(self.sp_builder_rule_source.label())
+                                .show_ui(ui, |ui| {
+                                    for &s in GameSource::ALL {
+                                        ui.selectable_value(&mut self.sp_builder_rule_source, s, s.label());
+                                    }
+                                });
+                        }
+                        10 => {
+                            egui::ComboBox::from_id_salt("sp_rule_st")
+                                .selected_text(self.sp_builder_rule_status.label())
+                                .show_ui(ui, |ui| {
+                                    for &st in CompletionStatus::ALL {
+                                        ui.selectable_value(&mut self.sp_builder_rule_status, st, st.label());
+                                    }
+                                });
+                        }
+                        _ => {}
+                    }
+                    ui.add_space(6.0);
+                    if ui
+                        .add_enabled(
+                            self.sp_builder_rules.len() < MAX_RULES_PER_PLAYLIST,
+                            egui::Button::new("+ Add Rule"),
+                        )
+                        .clicked()
+                    {
+                        let rule = match self.sp_builder_rule_kind {
+                            0 => PlaylistRule::UnplayedOnly,
+                            1 => PlaylistRule::MinPlaytimeHours(self.sp_builder_rule_num),
+                            2 => PlaylistRule::MaxPlaytimeHours(self.sp_builder_rule_num),
+                            3 => PlaylistRule::MaxHltbHours(self.sp_builder_rule_num),
+                            4 => PlaylistRule::MinSizeGb(self.sp_builder_rule_num),
+                            5 => PlaylistRule::MaxSizeGb(self.sp_builder_rule_num),
+                            6 => PlaylistRule::UntouchedDays(self.sp_builder_rule_num.max(0.0) as u32),
+                            7 => PlaylistRule::HasTag(self.sp_builder_rule_text.trim().to_string()),
+                            8 => PlaylistRule::SourceIs(self.sp_builder_rule_source),
+                            9 => PlaylistRule::MinRating(self.sp_builder_rule_num.clamp(1.0, 5.0) as u8),
+                            10 => PlaylistRule::StatusIs(self.sp_builder_rule_status),
+                            _ => PlaylistRule::FavoriteOnly,
+                        };
+                        self.sp_builder_rules.push(rule);
+                    }
+                    ui.add_space(10.0);
+                    let can_save = !self.sp_builder_name.trim().is_empty() && !self.sp_builder_rules.is_empty();
+                    if ui
+                        .add_enabled(can_save, egui::Button::new("Create Smart Playlist"))
+                        .clicked()
+                    {
+                        let n = self.sp_builder_name.trim().to_string();
+                        let id = format!(
+                            "sp_{}",
+                            crate::storage::fnv1a_hex(&format!("{n}:{}", now_epoch()))
+                        );
+                        self.config.smart_playlists.push(SmartPlaylist {
+                            id: id.clone(),
+                            name: n,
+                            rules: std::mem::take(&mut self.sp_builder_rules),
+                            builtin: false,
+                        });
+                        self.active_tab = LibraryViewTab::SmartPlaylist(id);
+                        self.config_dirty = true;
+                        self.sp_version = self.sp_version.wrapping_add(1);
+                        self.sp_builder_open = false;
+                        self.toast("Created smart playlist.");
+                    }
+                });
+            if !keep {
+                self.sp_builder_open = false;
+            }
+        }
+
+        if self.config_lab_open {
+            let mut keep = true;
+            let theme = self.config.theme.clone();
+            egui::Window::new(format!("Config Lab - {}", self.config_lab_game_title))
+                .open(&mut keep)
+                .collapsible(false)
+                .resizable(true)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .default_size(Vec2::new(720.0, 480.0))
+                .show(ctx, |ui| {
+                    if self.config_lab_rx.is_some() {
+                        ui.label(
+                            RichText::new("Scanning game and AppData folders for config files...")
+                                .font(body_font(12.0))
+                                .color(rgb(theme.text_muted)),
+                        );
+                        return;
+                    }
+                    if let Some(ref err) = self.config_lab_error {
+                        ui.label(RichText::new(err).font(body_font(11.5)).color(rgb([246, 138, 138])));
+                    }
+                    ui.columns(2, |cols| {
+                        cols[0].label(RichText::new("DISCOVERED CONFIGS").font(mono_font(10.0)).color(rgb(theme.accent)));
+                        egui::ScrollArea::vertical().id_salt("cfg_lab_list").max_height(380.0).show(&mut cols[0], |ui| {
+                            if self.config_lab_files.is_empty() {
+                                ui.label(RichText::new("No editable config files found (INI/CFG/JSON/TOML/XML <= 1 MB).").font(body_font(11.0)).color(rgb(theme.text_muted)));
+                            }
+                            let mut pick_idx: Option<usize> = None;
+                            for (i, cf) in self.config_lab_files.iter().enumerate() {
+                                let name = cf.path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+                                let lbl = if cf.has_backup { format!("{name} [bak]") } else { name.to_string() };
+                                if ui
+                                    .selectable_label(self.config_lab_selected == Some(i), lbl)
+                                    .on_hover_text(format!(
+                                        "{} ({})",
+                                        cf.path.display(),
+                                        crate::storage::format_bytes(cf.size_bytes)
+                                    ))
+                                    .clicked()
+                                {
+                                    pick_idx = Some(i);
+                                }
+                            }
+                            if let Some(i) = pick_idx {
+                                let path = self.config_lab_files[i].path.clone();
+                                match read_safe_config_text(&path) {
+                                    Ok(txt) => {
+                                        self.config_lab_selected = Some(i);
+                                        self.config_lab_orig_text = txt.clone();
+                                        self.config_lab_raw_draft = txt.clone();
+                                        self.config_lab_ini_entries = parse_ini_entries(&txt);
+                                        self.config_lab_ini_drafts = self
+                                            .config_lab_ini_entries
+                                            .iter()
+                                            .map(|e| (e.line_idx, e.value.clone()))
+                                            .collect();
+                                        self.config_lab_error = None;
+                                    }
+                                    Err(e) => self.config_lab_error = Some(e),
+                                }
+                            }
+                        });
+
+                        if let Some(sel) = self.config_lab_selected
+                            && let Some(cf) = self.config_lab_files.get(sel).cloned()
+                        {
+                            let proposed = if cf.format == ConfigFormat::IniLike {
+                                patch_ini_lines(&self.config_lab_orig_text, &self.config_lab_ini_drafts)
+                            } else {
+                                self.config_lab_raw_draft.clone()
+                            };
+                            let diffs = simple_line_diff(&self.config_lab_orig_text, &proposed);
+                            cols[1].horizontal(|ui| {
+                                if ui.add_enabled(!diffs.is_empty(), egui::Button::new("Save (with .bak)")).clicked() {
+                                    match write_config_with_backup(&cf.path, &proposed) {
+                                        Ok(()) => {
+                                            self.config_lab_orig_text = proposed.clone();
+                                            if let Some(item) = self.config_lab_files.get_mut(sel) {
+                                                item.has_backup = true;
+                                            }
+                                            self.config_lab_error = None;
+                                            self.toast("Config saved with verified .olauncher.bak backup.");
+                                        }
+                                        Err(e) => self.config_lab_error = Some(e),
+                                    }
+                                }
+                                if ui.add_enabled(cf.has_backup, egui::Button::new("Rollback Backup")).clicked() {
+                                    match rollback_config_backup(&cf.path).and_then(|()| read_safe_config_text(&cf.path)) {
+                                        Ok(txt) => {
+                                            self.config_lab_orig_text = txt.clone();
+                                            self.config_lab_raw_draft = txt.clone();
+                                            self.config_lab_ini_entries = parse_ini_entries(&txt);
+                                            self.config_lab_ini_drafts = self
+                                                .config_lab_ini_entries
+                                                .iter()
+                                                .map(|e| (e.line_idx, e.value.clone()))
+                                                .collect();
+                                            self.config_lab_error = None;
+                                            self.toast("Rolled back config from backup.");
+                                        }
+                                        Err(e) => self.config_lab_error = Some(e),
+                                    }
+                                }
+                            });
+                            cols[1].label(RichText::new(format!("{} pending line change(s)", diffs.len())).font(mono_font(9.5)).color(rgb(theme.accent)));
+                            if !diffs.is_empty() {
+                                egui::CollapsingHeader::new(
+                                    RichText::new("Inline Diff Preview")
+                                        .font(mono_font(9.2))
+                                        .color(rgb(theme.accent_secondary)),
+                                )
+                                .id_salt("cfg_lab_diff")
+                                .show(&mut cols[1], |ui| {
+                                    for (ln, before, after) in diffs.iter().take(20) {
+                                        ui.label(
+                                            RichText::new(format!("L{ln}: - {before}"))
+                                                .font(mono_font(9.0))
+                                                .color(rgb([246, 138, 138])),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("L{ln}: + {after}"))
+                                                .font(mono_font(9.0))
+                                                .color(rgb([106, 240, 178])),
+                                        );
+                                    }
+                                });
+                            }
+                            egui::ScrollArea::vertical().id_salt("cfg_lab_edit").max_height(330.0).show(&mut cols[1], |ui| {
+                                if cf.format == ConfigFormat::IniLike {
+                                    for (idx, ent) in self.config_lab_ini_entries.iter().enumerate() {
+                                        if let Some((_, val)) = self.config_lab_ini_drafts.get_mut(idx) {
+                                            ui.horizontal(|ui| {
+                                                let lbl = if ent.section.is_empty() {
+                                                    ent.key.clone()
+                                                } else {
+                                                    format!("[{}] {}", ent.section, ent.key)
+                                                };
+                                                ui.label(RichText::new(lbl).font(mono_font(9.5)).color(rgb(theme.text_muted)));
+                                                ui.add(egui::TextEdit::singleline(val).desired_width(140.0));
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.config_lab_raw_draft)
+                                            .font(mono_font(10.0))
+                                            .desired_rows(18)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                }
+                            });
+                        } else {
+                            cols[1].label(RichText::new("Select a config file on the left to inspect and edit safely.").font(body_font(11.5)).color(rgb(theme.text_muted)));
+                        }
+                    });
+                });
+            if !keep {
+                self.config_lab_open = false;
+            }
         }
 
         if self.update_modal_open {

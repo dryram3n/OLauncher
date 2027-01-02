@@ -120,7 +120,9 @@ pub fn config_file() -> Option<PathBuf> {
 pub fn clean_path_string(path: &Path) -> String {
     let s = path.to_string_lossy().replace('/', "\\");
     let trimmed = s.trim_end_matches('\\');
-    let is_root = trimmed.len() == 2 && trimmed.as_bytes()[1] == b':';
+    let is_root = trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':';
     if is_root {
         format!("{trimmed}\\")
     } else if trimmed.is_empty() {
@@ -151,7 +153,10 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 pub fn is_drive_root(path: &Path) -> bool {
     let text = clean_path_string(path);
     let trimmed = text.trim_end_matches('\\');
-    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+    if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
         return true;
     }
     let mut comps = Path::new(&text).components();
@@ -218,13 +223,42 @@ pub fn normalize_install_dir(raw: &str) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("Enter a full path, like C:\\Games\\OLauncher.".to_string());
     }
+    let mut has_disk_prefix = false;
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
     for component in path.components() {
-        if let std::path::Component::Normal(name) = component {
-            let text = name.to_string_lossy();
-            if text.ends_with('.') || text.ends_with(' ') {
-                return Err("Folder names can't end with a space or a period.".to_string());
+        match component {
+            std::path::Component::Prefix(p) => {
+                if matches!(p.kind(), std::path::Prefix::Disk(_)) {
+                    has_disk_prefix = true;
+                } else {
+                    return Err("Choose a folder on a local drive.".to_string());
+                }
             }
+            std::path::Component::ParentDir | std::path::Component::CurDir => {
+                return Err("Install path cannot contain '.' or '..' segments.".to_string());
+            }
+            std::path::Component::Normal(name) => {
+                let text = name.to_string_lossy();
+                if text.contains(':') {
+                    return Err("Folder names cannot contain ':'.".to_string());
+                }
+                if text.ends_with('.') || text.ends_with(' ') {
+                    return Err("Folder names can't end with a space or a period.".to_string());
+                }
+                let upper = text.to_ascii_uppercase();
+                let stem = upper.split('.').next().unwrap_or(&upper);
+                if RESERVED.contains(&stem) {
+                    return Err("Folder name uses a reserved Windows device name.".to_string());
+                }
+            }
+            std::path::Component::RootDir => {}
         }
+    }
+    if !has_disk_prefix {
+        return Err("Choose a folder on a local drive.".to_string());
     }
     // Bare drive-relative paths like "C:Games" are not absolute; verified above.
     let cleaned = clean_path_string(&path);
@@ -256,16 +290,20 @@ fn known_folder(id: windows_sys::core::GUID) -> Option<PathBuf> {
     unsafe {
         let mut pw: windows_sys::core::PWSTR = std::ptr::null_mut();
         let hr = SHGetKnownFolderPath(&id, 0, std::ptr::null_mut(), &mut pw);
-        if hr < 0 || pw.is_null() {
-            return None;
+        let path_opt = if hr >= 0 && !pw.is_null() {
+            let mut len = 0usize;
+            while *pw.add(len) != 0 {
+                len += 1;
+            }
+            let os = OsString::from_wide(std::slice::from_raw_parts(pw, len));
+            Some(PathBuf::from(os))
+        } else {
+            None
+        };
+        if !pw.is_null() {
+            CoTaskMemFree(pw as *const core::ffi::c_void);
         }
-        let mut len = 0usize;
-        while *pw.add(len) != 0 {
-            len += 1;
-        }
-        let os = OsString::from_wide(std::slice::from_raw_parts(pw, len));
-        CoTaskMemFree(pw as *const core::ffi::c_void);
-        let path = PathBuf::from(os);
+        let path = path_opt?;
         if path.as_os_str().is_empty() {
             None
         } else {
@@ -432,7 +470,7 @@ pub fn read_exe_version(path: &Path) -> Option<String> {
             .collect();
         let mut handle = 0u32;
         let size = GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle);
-        if size == 0 {
+        if size == 0 || size > 16 * 1024 * 1024 {
             return None;
         }
         let mut buf: Vec<u32> = vec![0; (size as usize).div_ceil(4)];
@@ -486,6 +524,18 @@ pub fn read_exe_version(path: &Path) -> Option<String> {
 fn read_string(key: &RegKey, name: &str) -> Option<String> {
     let value: String = key.get_value(name).ok()?;
     let trimmed = value.trim().trim_matches('"').trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Preserves surrounding quotes so command lines like `"C:\Path\app.exe" --background`
+/// keep their leading quote intact for parsing.
+fn read_raw_string(key: &RegKey, name: &str) -> Option<String> {
+    let value: String = key.get_value(name).ok()?;
+    let trimmed = value.trim().to_string();
     if trimmed.is_empty() {
         None
     } else {
@@ -548,7 +598,7 @@ fn read_registry_info_tail(mut info: RegistryInfo) -> RegistryInfo {
             read_string(&key, "InstallLocation")
                 .or_else(|| read_string(&key, "Inno Setup: App Path")),
         );
-        info.legacy_uninstaller = read_string(&key, "UninstallString")
+        info.legacy_uninstaller = read_raw_string(&key, "UninstallString")
             .and_then(|s| parse_uninstaller_path(&s))
             .filter(|p| p.is_file())
             .or_else(|| {
@@ -560,7 +610,7 @@ fn read_registry_info_tail(mut info: RegistryInfo) -> RegistryInfo {
     }
 
     if let Ok(run) = hkcu.open_subkey(RUN_SUBKEY) {
-        info.run_value = read_string(&run, RUN_VALUE);
+        info.run_value = read_raw_string(&run, RUN_VALUE);
     }
 
     info.config_start_with_windows = read_config_startup_flag();
@@ -821,11 +871,12 @@ pub fn remove_registry_for_install(exe: &Path) {
     let info = read_registry_info();
 
     // HKCU\Software\OLauncher
+    let default_dir = default_install_dir();
     let install_path_matches = info
         .install_path
         .as_ref()
         .map(|p| same_path(p, dir))
-        .unwrap_or(true);
+        .unwrap_or_else(|| !info.own_key_present && same_path(&default_dir, dir));
     if install_path_matches {
         let _ = hkcu.delete_subkey_all(APP_REG_SUBKEY);
     }
@@ -835,7 +886,7 @@ pub fn remove_registry_for_install(exe: &Path) {
         .own_location
         .as_ref()
         .map(|p| same_path(p, dir))
-        .unwrap_or(true);
+        .unwrap_or_else(|| same_path(&default_dir, dir));
     if info.own_key_present && own_matches {
         let _ = hkcu.delete_subkey_all(UNINSTALL_SUBKEY);
     }
@@ -878,7 +929,7 @@ pub fn sync_start_with_windows(exe: &Path, enabled: bool) -> Result<(), String> 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if enabled {
         let exe_text = clean_path_string(exe);
-        let value = format!("\"{exe_text}\"");
+        let value = format!("\"{exe_text}\" --background");
         let (run, _) = hkcu
             .create_subkey(RUN_SUBKEY)
             .map_err(|e| format!("Failed updating startup entry: {e}"))?;
@@ -926,26 +977,59 @@ fn patch_config_startup(enabled: bool) {
 }
 
 fn write_text_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension(format!("json.tmp{}", std::process::id()));
-    fs::write(&tmp, text)?;
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e)
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(25 * (attempt + 1) as u64));
+                }
+            }
         }
     }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
 }
 
 // ---------------------------------------------------------------------------------------
 // Shortcuts (WScript.Shell via hidden PowerShell, values passed through env vars)
 // ---------------------------------------------------------------------------------------
 
+fn system_powershell_exe() -> PathBuf {
+    let root = std::env::var("SystemRoot")
+        .or_else(|_| std::env::var("WINDIR"))
+        .unwrap_or_else(|_| r"C:\Windows".to_string());
+    let candidate = PathBuf::from(root)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if candidate.is_file() {
+        candidate
+    } else {
+        PathBuf::from("powershell.exe")
+    }
+}
+
 fn run_hidden_powershell(
     script: &str,
     envs: &[(&str, String)],
 ) -> Result<std::process::Output, String> {
-    let mut cmd = Command::new("powershell");
+    let mut cmd = Command::new(system_powershell_exe());
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -1106,16 +1190,12 @@ pub fn stop_running_olauncher(install_dir: &Path, skip_pid: Option<u32>) -> Resu
     let script = "\
 $target = [IO.Path]::GetFullPath($env:OL_TARGET_EXE); \
 $skip = 0; if ($env:OL_SKIP_PID -match '^\\d+$') { $skip = [int]$env:OL_SKIP_PID }; \
-Get-Process -Name 'olauncher' -ErrorAction SilentlyContinue | ForEach-Object { \
-  if ($_.Id -ne $skip) { \
-    try { \
-      $path = $_.Path; \
-      if ($path -and ([IO.Path]::GetFullPath($path) -ieq $target)) { \
-        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue; \
-      } \
-    } catch {} \
-  } \
-}; \
+$procs = @(Get-Process -Name 'olauncher' -ErrorAction SilentlyContinue | Where-Object { \
+  if ($_.Id -eq $skip) { return $false }; \
+  try { $p = $_.Path; $p -and ([IO.Path]::GetFullPath($p) -ieq $target) } catch { $false } \
+}); \
+foreach ($proc in $procs) { try { $null = $proc.CloseMainWindow() } catch {} }; \
+foreach ($proc in $procs) { try { if (-not $proc.WaitForExit(1500)) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; $null = $proc.WaitForExit(3000) } } catch {} }; \
 exit 0";
     let output = run_hidden_powershell(
         script,

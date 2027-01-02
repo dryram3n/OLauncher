@@ -30,7 +30,9 @@ impl Drop for Guard {
 pub fn acquire(immersive: bool) -> Instance {
     use crate::tray::{TRAY_WINDOW_CLASS, WM_WAKE_IMMERSIVE, WM_WAKE_SHOW};
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError,
+    };
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, PostMessageW,
@@ -48,7 +50,10 @@ pub fn acquire(immersive: bool) -> Instance {
     let name = wide("Local\\OLauncher.Gui.SingleInstance");
     let (handle, already_running) = unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        (h, !h.is_null() && GetLastError() == ERROR_ALREADY_EXISTS)
+        let err = GetLastError();
+        let exists = (!h.is_null() && err == ERROR_ALREADY_EXISTS)
+            || (h.is_null() && err == ERROR_ACCESS_DENIED);
+        (h, exists)
     };
 
     if !already_running {
@@ -60,7 +65,7 @@ pub fn acquire(immersive: bool) -> Instance {
     for _ in 0..60 {
         let hwnd = unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) };
         if !hwnd.is_null() {
-            unsafe {
+            let posted = unsafe {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, &mut pid);
                 // We were just launched by the user, so we hold foreground rights; hand them
@@ -73,12 +78,25 @@ pub fn acquire(immersive: bool) -> Instance {
                 } else {
                     WM_WAKE_SHOW
                 };
-                PostMessageW(hwnd, msg, 0, 0);
+                PostMessageW(hwnd, msg, 0, 0) != 0
+            };
+            if posted {
+                if !handle.is_null() {
+                    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+                }
+                return Instance::Forwarded;
             }
-            if !handle.is_null() {
-                unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+            // Existing instance may be closing right now; re-attempt mutex ownership briefly.
+            let retry_h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if !retry_h.is_null() && unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                if !handle.is_null() {
+                    unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+                }
+                return Instance::Primary(Guard { handle: retry_h });
             }
-            return Instance::Forwarded;
+            if !retry_h.is_null() {
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(retry_h) };
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
